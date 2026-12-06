@@ -1,21 +1,18 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 const INVALID_OWNER_GRACE_MS = 5000;
 
 export class JobBusyError extends Error {
-  constructor(jobId, owner = {}, scope = "job") {
+  constructor(jobId, owner = {}) {
     const ownerText = owner.pid
       ? `under PID ${owner.pid}`
       : "by another orchestrator that is still acquiring its lock";
-    const subject = scope === "publisher" ? "Another video publishing job" : `Job ${jobId}`;
-    super(`${subject} is already running ${ownerText}; refusing a second orchestrator`);
+    super(`Job ${jobId} is already running ${ownerText}; refusing a second orchestrator`);
     this.name = "JobBusyError";
     this.jobId = jobId;
     this.owner = owner;
-    this.scope = scope;
   }
 }
 
@@ -56,18 +53,11 @@ function secureDirectory(directory) {
   fs.chmodSync(directory, 0o700);
 }
 
-export function resolvePublisherLockDirectory() {
-  const root = process.env.VIDEO_PUBLISHER_V2_LOCK_ROOT
-    ? path.resolve(process.env.VIDEO_PUBLISHER_V2_LOCK_ROOT)
-    : path.join(os.homedir(), ".video-publisher", "v2-locks");
-  return path.join(root, "publisher");
-}
-
 export function assertJobLockOwner(jobDir, token) {
   const lockPath = path.join(jobDir, "orchestrator.lock");
   const owner = readOwner(lockPath);
   if (!token || owner.token !== token || !processAlive(Number(owner.pid))) {
-    throw new JobBusyError(owner.jobId || path.basename(jobDir), owner, owner.scope || "publisher");
+    throw new JobBusyError(owner.jobId || path.basename(jobDir), owner);
   }
   return owner;
 }
@@ -75,7 +65,7 @@ export function assertJobLockOwner(jobDir, token) {
 export function registerJobLockMember(jobDir, token, { pid = process.pid, role = "worker" } = {}) {
   const lockPath = path.join(jobDir, "orchestrator.lock");
   assertJobLockOwner(jobDir, token);
-  if (!Number.isInteger(Number(pid)) || Number(pid) < 1) throw new Error("publisher lock member pid must be a positive integer");
+  if (!Number.isInteger(Number(pid)) || Number(pid) < 1) throw new Error("job lock member pid must be a positive integer");
   const membersPath = path.join(lockPath, "members");
   secureDirectory(membersPath);
   const memberId = `${Number(pid)}-${crypto.randomUUID()}`;
@@ -104,7 +94,18 @@ function invalidOwnerIsStale(lockPath) {
   }
 }
 
-export function acquireJobLock(jobDir, { jobId, packagePath, scope = "job" } = {}) {
+export function isJobLockActive(jobDir) {
+  const lockPath = path.join(jobDir, "orchestrator.lock");
+  if (!fs.existsSync(lockPath)) return false;
+  const owner = readOwner(lockPath);
+  const ownerPid = Number(owner.pid);
+  if (Number.isInteger(ownerPid)) {
+    return processAlive(ownerPid) || liveMembers(lockPath, owner.token).length > 0;
+  }
+  return !invalidOwnerIsStale(lockPath);
+}
+
+export function acquireJobLock(jobDir, { jobId, packagePath } = {}) {
   const lockPath = path.join(jobDir, "orchestrator.lock");
   secureDirectory(jobDir);
 
@@ -112,7 +113,7 @@ export function acquireJobLock(jobDir, { jobId, packagePath, scope = "job" } = {
     try {
       fs.mkdirSync(lockPath, { mode: 0o700 });
       const token = crypto.randomUUID();
-      const owner = { pid: process.pid, token, scope, jobId, packagePath, acquiredAt: new Date().toISOString() };
+      const owner = { pid: process.pid, token, jobId, packagePath, acquiredAt: new Date().toISOString() };
       fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify(owner, null, 2), { mode: 0o600 });
       let released = false;
       const release = () => {
@@ -134,7 +135,7 @@ export function acquireJobLock(jobDir, { jobId, packagePath, scope = "job" } = {
         fs.rmSync(lockPath, { recursive: true, force: true });
         continue;
       }
-      throw new JobBusyError(jobId || path.basename(jobDir), owner, scope);
+      throw new JobBusyError(jobId || path.basename(jobDir), owner);
     }
   }
   throw new Error(`Could not acquire orchestrator lock for job ${jobId || path.basename(jobDir)}`);

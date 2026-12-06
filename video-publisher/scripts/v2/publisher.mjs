@@ -17,7 +17,7 @@ import {
 import { loadConfig } from "../lib/config.mjs";
 import { inspectMediaFile, validateMediaForPlatform } from "../lib/media.mjs";
 import { buildIdentity } from "./lib/identity.mjs";
-import { acquireJobLock, JobBusyError, resolvePublisherLockDirectory } from "./lib/job-lock.mjs";
+import { acquireJobLock, JobBusyError } from "./lib/job-lock.mjs";
 import { JobStore } from "./lib/job-store.mjs";
 import { BLOCKER, PLATFORMS, classifyVerdict, compactVerdict, evaluateObservation, videoReceiptFromObservation } from "./lib/model.mjs";
 import { parseV2Result } from "./lib/result-line.mjs";
@@ -51,7 +51,7 @@ const validators = {
 
 class UsageError extends Error {}
 const activeLockReleases = [];
-let publisherLockToken = "";
+let jobLockToken = "";
 
 function positive(raw, name) {
   const value = Number(raw);
@@ -92,6 +92,7 @@ function initialState(jobId, identity, args) {
     cover: identity.cover,
     packagePath: args.packagePath,
     taskSuffix: args.taskSuffix,
+    profileId: args.profileId || null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     status: "new",
@@ -313,14 +314,9 @@ async function main() {
   if (args.operation === "replace-cover" && !stateExisted) throw new UsageError(`replace-cover job does not exist: ${jobId}`);
   if (["resume"].includes(args.operation) && !stateExisted) throw new UsageError(`${args.operation} requires an existing job: ${jobId}`);
   if (["create", "repost"].includes(args.operation) && stateExisted) throw new UsageError(`${args.operation} requires a new job id; job already exists: ${jobId}`);
-  const publisherRelease = acquireJobLock(resolvePublisherLockDirectory(), {
-    jobId,
-    packagePath: args.packagePath,
-    scope: "publisher",
-  });
-  publisherLockToken = publisherRelease.token;
-  activeLockReleases.push(publisherRelease);
-  activeLockReleases.push(acquireJobLock(jobDir, { jobId, packagePath: args.packagePath }));
+  const jobRelease = acquireJobLock(jobDir, { jobId, packagePath: args.packagePath });
+  jobLockToken = jobRelease.token;
+  activeLockReleases.push(jobRelease);
   let deferredAcceptedFingerprints = [];
   if (stateExisted && args.operation !== "replace-cover") {
     try {
@@ -368,6 +364,7 @@ async function main() {
     else if (!identity.missingCoverPaths?.length) state.awaitingCover = false;
   }
   if (args.operation === "inspect" && stateExisted) args.freshSpace = false;
+  if (args.profileId) state.profileId = args.profileId;
   if (args.keepSpace) state.keepSpace = true;
   if (shouldRotateSpaces(args, state)) {
     const stamp = args.spaceSuffix || uniqueSpaceSuffix();
@@ -481,8 +478,10 @@ async function main() {
         VIDEO_PUBLISHER_V2_CHECKPOINT_PATH: store.receiptCheckpointPath(platform),
         VIDEO_PUBLISHER_V2_FINGERPRINT: invokedFingerprint,
         VIDEO_PUBLISHER_V2_TASK_NAME: item.taskSpaceName || "",
+        VIDEO_PUBLISHER_V2_PROFILE_ID: args.profileId || state.profileId || "",
         VIDEO_PUBLISHER_V2_VIDEO_RECEIPT: JSON.stringify(item.videoReceipt || null),
-        VIDEO_PUBLISHER_V2_PUBLISHER_LOCK_TOKEN: publisherLockToken,
+        VIDEO_PUBLISHER_V2_JOB_LOCK_DIR: jobDir,
+        VIDEO_PUBLISHER_V2_JOB_LOCK_TOKEN: jobLockToken,
         VIDEO_PUBLISHER_V2_DEFER_COVER: deferCoverStartup && !resolvedCoverPlatforms.has(platform) && phase !== "mutate" ? "1" : "0",
       },
     });

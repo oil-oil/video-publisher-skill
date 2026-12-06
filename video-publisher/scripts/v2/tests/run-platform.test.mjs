@@ -124,9 +124,11 @@ test("platform runner rejects an account that is not configured as available",as
   assert.match(result.stderr,/not configured as available: douyin/);
 });
 
-test("an orphaned Ego child keeps the publisher lock busy after its runner dies",async()=>{
+test("an orphaned Ego child keeps only its job lock busy after its runner dies",async()=>{
   const root=await fs.promises.mkdtemp(path.join(os.tmpdir(),"video-publisher-v2-orphan-member-test-"));
   const lockRoot=path.join(root,"locks");
+  const jobDir=path.join(root,"job-a");
+  const otherJobDir=path.join(root,"job-b");
   const videoPath=path.join(root,"sample.mp4");
   const packagePath=path.join(root,"package.json");
   const configPath=path.join(root,"config.json");
@@ -136,8 +138,9 @@ test("an orphaned Ego child keeps the publisher lock busy after its runner dies"
   await fs.promises.writeFile(configPath,JSON.stringify({schemaVersion:2,onboarding:{completed:true},sourceDirectory:root,availablePlatforms:["xiaohongshu"],defaultPlatforms:["xiaohongshu"]}));
   await fs.promises.writeFile(fakeEgoPath,'import fs from "node:fs"; for await (const chunk of process.stdin) {} fs.writeFileSync(process.env.VIDEO_PUBLISHER_TEST_READY, "ready"); setTimeout(() => {}, 30000);');
   await fs.promises.chmod(fakeEgoPath,0o755);
-  const runner=spawn(process.execPath,[path.join(V2_DIR,"run-platform.mjs"),"xiaohongshu",packagePath,"inspect"],{stdio:"ignore",env:{...process.env,VIDEO_PUBLISHER_CONFIG:configPath,VIDEO_PUBLISHER_V2_EGO_COMMAND:fakeEgoPath,VIDEO_PUBLISHER_V2_LOCK_ROOT:lockRoot,VIDEO_PUBLISHER_TEST_READY:path.join(root,"child-ready")}});
-  const membersPath=path.join(lockRoot,"publisher","orchestrator.lock","members");
+  const jobRelease=acquireJobLock(jobDir,{jobId:"job-a",packagePath});
+  const runner=spawn(process.execPath,[path.join(V2_DIR,"run-platform.mjs"),"xiaohongshu",packagePath,"inspect"],{stdio:"ignore",env:{...process.env,VIDEO_PUBLISHER_CONFIG:configPath,VIDEO_PUBLISHER_V2_EGO_COMMAND:fakeEgoPath,VIDEO_PUBLISHER_V2_LOCK_ROOT:lockRoot,VIDEO_PUBLISHER_V2_JOB_LOCK_DIR:jobDir,VIDEO_PUBLISHER_V2_JOB_LOCK_TOKEN:jobRelease.token,VIDEO_PUBLISHER_TEST_READY:path.join(root,"child-ready")}});
+  const membersPath=path.join(jobDir,"orchestrator.lock","members");
   await waitFor(()=>fs.existsSync(membersPath)&&fs.readdirSync(membersPath).some(name=>name.endsWith(".json")));
   await waitFor(()=>fs.existsSync(path.join(root,"child-ready")));
   const memberPath=path.join(membersPath,fs.readdirSync(membersPath).find(name=>name.endsWith(".json")));
@@ -145,20 +148,64 @@ test("an orphaned Ego child keeps the publisher lock busy after its runner dies"
   const runnerClosed=new Promise(resolve=>runner.once("close",resolve));
   runner.kill("SIGKILL");
   await runnerClosed;
-  const publisherDirectory=path.join(lockRoot,"publisher");
+  // Simulate dead parent orchestrator so member-only liveness determines job lock busyness.
+  const ownerPath=path.join(jobDir,"orchestrator.lock","owner.json");
+  const owner=JSON.parse(await fs.promises.readFile(ownerPath,"utf8"));
+  await fs.promises.writeFile(ownerPath,JSON.stringify({...owner,pid:99999999}),{mode:0o600});
   let childAlive = true;
   try { process.kill(member.pid, 0); } catch (error) {
     assert.equal(error.code, "ESRCH");
     assert.equal(process.platform, "win32", "POSIX orphan fixture must survive its parent");
     childAlive = false;
   }
+  const otherRelease=acquireJobLock(otherJobDir,{jobId:"job-b",packagePath});
+  otherRelease();
   if (childAlive) {
-    assert.throws(()=>acquireJobLock(publisherDirectory,{jobId:"replacement",scope:"publisher"}),JobBusyError);
+    assert.throws(()=>acquireJobLock(jobDir,{jobId:"job-a",packagePath}),JobBusyError);
     process.kill(member.pid,"SIGKILL");
     await waitFor(()=>{try{process.kill(member.pid,0);return false}catch{return true}});
   }
-  const replacement=acquireJobLock(publisherDirectory,{jobId:"replacement",scope:"publisher"});
+  const replacement=acquireJobLock(jobDir,{jobId:"job-a",packagePath});
   replacement();
+  jobRelease();
+});
+
+test("direct platform runners do not create a global publisher lock and run concurrently across platforms",async()=>{
+  const root=await fs.promises.mkdtemp(path.join(os.tmpdir(),"video-publisher-v2-direct-parallel-test-"));
+  try {
+    const lockRoot=path.join(root,"locks");
+    const videoPath=path.join(root,"sample.mp4");
+    const packagePath=path.join(root,"package.json");
+    const configPath=path.join(root,"config.json");
+    const fakeEgoPath=path.join(root,"fake-ego.mjs");
+    await fs.promises.writeFile(videoPath,mp4WithDuration(12));
+    await fs.promises.writeFile(packagePath,JSON.stringify({videoPath,title:"Parallel direct",xhsTopics:["Test"],douyinTopics:["Test"],cover:{uploadCustomCover:false}}));
+    await fs.promises.writeFile(configPath,JSON.stringify({schemaVersion:2,onboarding:{completed:true},sourceDirectory:root,availablePlatforms:["xiaohongshu","douyin"],defaultPlatforms:["xiaohongshu","douyin"]}));
+    await fs.promises.writeFile(fakeEgoPath,`
+      import fs from 'node:fs';
+      import path from 'node:path';
+      let script=''; for await (const chunk of process.stdin) script += chunk;
+      const platform=JSON.parse(script.match(/^const platform = (.+);$/m)[1]);
+      fs.writeFileSync(path.join(process.env.VIDEO_PUBLISHER_SYNC_DIR, platform + '.started'), '1');
+      const other = platform === 'xiaohongshu' ? 'douyin.started' : 'xiaohongshu.started';
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !fs.existsSync(path.join(process.env.VIDEO_PUBLISHER_SYNC_DIR, other))) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      console.log('VIDEO_PUBLISHER_V2_RESULT:'+JSON.stringify({ platform, phase:'inspect', finalPublishClicked:false, gates:{authenticated:{ok:false}}, blocker:{code:'AUTH_REQUIRED',message:'mock auth',requiresUser:true} }));
+    `);
+    const syncDir=path.join(root,"sync");
+    await fs.promises.mkdir(syncDir);
+    const env={...process.env,VIDEO_PUBLISHER_CONFIG:configPath,VIDEO_PUBLISHER_V2_EGO_COMMAND:fakeEgoPath,VIDEO_PUBLISHER_V2_LOCK_ROOT:lockRoot,VIDEO_PUBLISHER_SYNC_DIR:syncDir};
+    const results=await Promise.all([
+      run(process.execPath,[path.join(V2_DIR,"run-platform.mjs"),"xiaohongshu",packagePath,"inspect"],{env}),
+      run(process.execPath,[path.join(V2_DIR,"run-platform.mjs"),"douyin",packagePath,"inspect"],{env}),
+    ]);
+    assert.deepEqual(results.map(item=>item.code),[0,0],results.map(item=>item.stderr).join("\n"));
+    assert.equal(fs.existsSync(path.join(lockRoot,"publisher")),false);
+  } finally {
+    await fs.promises.rm(root,{recursive:true,force:true});
+  }
 });
 
 test("platform runner turns an Ego process failure into structured page evidence",async()=>{

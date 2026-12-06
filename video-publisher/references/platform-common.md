@@ -11,9 +11,9 @@ Read this file and the exact platform reference before changing a live adapter.
 
 ## Ownership And Safety
 
-One orchestrator owns all platform task spaces. Do not use sub Agents for live creator-page control.
+One orchestrator owns the platform task spaces within a job. Do not use sub Agents for live creator-page control.
 
-Before reading or writing job state or starting a platform phase, acquire the account-wide publisher lock under the fixed lock root and then the job-directory `orchestrator.lock`. The publisher lock is independent of `--state-root`; direct platform diagnosis must join the same ownership token or acquire it itself. Register every spawned Ego controller as a token-bound member PID. Treat the lock as stale only when the owner and every registered member are dead. The job lock additionally protects persisted state, and a fresh lock whose owner file is still being written remains busy.
+Before reading or writing job state or starting a platform phase, acquire the job-directory `orchestrator.lock`. When spawned by an orchestrator, `run-platform.mjs` verifies parent job-lock ownership and registers each spawned Ego controller as a token-bound member PID on that job lock. Treat the job lock as stale only when the owner and every registered member are dead; a fresh lock whose owner file is still being written remains busy.
 
 During draft preparation, never click a final `发布`, `发布笔记`, `发表`, `立即投稿`, `保存`, `安排时间`, `Save`, `Publish`, or `Schedule` button. Every adapter result must leave `finalPublishClicked: false`. The shared core installs a capture-phase click/submit guard; draft safety passes only when `guardArmed: true` and `blockedAttempts: 0` are observed from the live page. After a fresh READY inspection, the calling Agent may release this guard on the exact page only for a user-confirmed final publication, following the separate branch in `SKILL.md`; this is never an adapter phase or a standing preference.
 
@@ -44,7 +44,7 @@ Before step 1, validate the exact local media for every selected platform. Douyi
 
 The maintained adapter runner also takes an atomic per-platform filesystem lock. A second process targeting the same platform fails before opening Ego instead of overlapping with an active upload, mutation, inspection, or verification. Stale locks from dead processes are removed automatically. This still permits the intended selected-platform parallel upload/check phases.
 
-The three lock levels solve different races: the account-wide publisher lock serializes video jobs across state roots, the job lock protects one persisted job, and platform locks prevent accidental same-platform overlap as defense in depth. Selected-platform upload/check parallelism remains available inside the owning job.
+The two lock levels solve different races without blocking concurrent jobs: the per-job `orchestrator.lock` protects one persisted job directory, and per-platform locks prevent accidental same-platform overlap as defense in depth. Multiple jobs targeting disjoint platforms (or independent direct platform runners) execute concurrently in separate Ego task spaces, while selected-platform upload/check parallelism remains available inside each owning job.
 
 Persist the exact task-space name alongside its numeric id. After an Ego crash, ids may be recycled for a different job; a live name mismatch is identity loss, never permission to enter that space. Select or recreate only the stored exact name, invalidate old-space receipts, and verify fresh page truth.
 

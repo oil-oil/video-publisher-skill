@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { acquireJobLock } from "../lib/job-lock.mjs";
 import {
   buildCleanupPlan,
   buildSpaceName,
   collectCompletedSpaces,
   collectJobSpaces,
+  collectProtectedSpaces,
   retireCurrentSpaces,
   selectSpacesToClose,
   shouldCloseCurrentSpaces,
@@ -270,4 +272,54 @@ test("retireCurrentSpaces records the previous identity before a fresh space is 
   retireCurrentSpaces(state, ["douyin"], "2026-08-16T00:00:00.000Z");
   assert.equal(state.retiredSpaces[0].name, "old");
   assert.equal(state.retiredSpaces[0].id, 4);
+});
+
+test("buildCleanupPlan protects active parallel orchestrator spaces even with matching cleanup prefix", async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "video-publisher-parallel-cleanup-"));
+  const activeJobDir = path.join(root, "active-parallel-job");
+  await fs.promises.mkdir(activeJobDir, { recursive: true });
+  await fs.promises.writeFile(path.join(activeJobDir, "state.json"), JSON.stringify({
+    status: "ready",
+    keepSpace: false,
+    platforms: {
+      douyin: { taskSpaceId: 31, taskSpaceName: "video publisher v2 douyin parallel-active" },
+    },
+    retiredSpaces: [{ id: 30, name: "video publisher v2 douyin parallel-retired" }],
+  }));
+  const release = acquireJobLock(activeJobDir, { jobId: "active-parallel-job" });
+  try {
+    assert.deepEqual(collectCompletedSpaces(root, "other-job"), { ids: [], names: [] });
+    const protectedSpaces = collectProtectedSpaces(root, "other-job");
+    assert.deepEqual(protectedSpaces.ids, [31]);
+    assert.deepEqual(protectedSpaces.names, ["video publisher v2 douyin parallel-active"]);
+
+    const plan = buildCleanupPlan({
+      platforms: ["xiaohongshu"],
+      keepSpace: false,
+      cleanupStaleSpaces: true,
+      cleanupNames: [],
+      cleanupPrefixes: ["video publisher v2"],
+      stateRoot: root,
+    }, {
+      jobId: "other-job",
+      platforms: { xiaohongshu: { taskSpaceId: 41, taskSpaceName: "video publisher v2 xiaohongshu done" } },
+    }, { complete: true, userControl: false });
+
+    assert.ok(plan.keepIds.includes(31));
+    assert.ok(plan.keepNames.includes("video publisher v2 douyin parallel-active"));
+    assert.equal(plan.closeNames.includes("video publisher v2 douyin parallel-active"), false);
+    const closed = selectSpacesToClose([
+      { id: 31, name: "video publisher v2 douyin parallel-active", ownership: "agent" },
+      { id: 41, name: "video publisher v2 xiaohongshu done", ownership: "agent" },
+    ], {
+      closeNames: new Set(plan.closeNames),
+      keepIds: new Set(plan.keepIds),
+      keepNames: new Set(plan.keepNames),
+      prefixes: plan.prefixes,
+    });
+    assert.deepEqual(closed.map(item => item.id), [41]);
+  } finally {
+    release();
+    await fs.promises.rm(root, { recursive: true, force: true });
+  }
 });

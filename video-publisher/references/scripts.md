@@ -141,7 +141,7 @@ State defaults to `~/.video-publisher/v2-jobs/<job-id>/`. The job stores the pac
 
 上传并行执行，不设跨平台完成屏障。五个平台都先执行 `upload_start`；页面证明视频仍在上传且对应安全字段已就绪时，立即通过单宽 UI 队列执行 `prefill`，再继续等待上传完成。视频号只提前填写描述并保持短标题为空；YouTube 提前填写详情和可编辑高级设置。封面、原创声明、B 站简介与创作声明、YouTube 可见性与最终步骤、最终修复和验证不会提前。平台一旦完成上传，就进入滚动串行收尾；普通阻塞只冻结该平台。
 
-Before state or browser work, production acquires the account-wide publisher lock under `${VIDEO_PUBLISHER_V2_LOCK_ROOT:-$HOME/.video-publisher/v2-locks}/publisher/`, then `<job-dir>/orchestrator.lock/`. The first is independent of `--state-root`; the second protects persisted state. Direct diagnosis proves parent-lock ownership or acquires the same lock, and each spawned Ego controller registers a token-bound member PID. Normal completion removes locks; crash recovery removes the publisher lock only after its owner and all registered members are dead.
+Before reading or writing job state or starting browser work, each orchestrator acquires only its per-job `<job-dir>/orchestrator.lock/` to protect persisted job state, and each spawned Ego controller registers a token-bound member PID on that job lock. There is no global cross-job publisher lock, so independent jobs (for example different videos or distinct `--job-id` runs targeting disjoint platforms) run concurrently in their own Ego task spaces without blocking or closing each other's active spaces. Normal completion removes the job lock; crash recovery removes it only after its owner and all registered members are dead.
 
 Job directories use mode `0700`. State, evidence, receipt checkpoints, and lock-owner JSON use mode `0600`; opening an existing job also repairs older broader permissions.
 

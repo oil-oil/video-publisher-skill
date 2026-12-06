@@ -15,7 +15,7 @@ import {
 } from "../lib/content-package.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import { inspectMediaFile, validateMediaForPlatform } from "../lib/media.mjs";
-import { acquireJobLock, assertJobLockOwner, registerJobLockMember, resolvePublisherLockDirectory } from "./lib/job-lock.mjs";
+import { assertJobLockOwner, registerJobLockMember } from "./lib/job-lock.mjs";
 import { PLATFORMS, requiredGates } from "./lib/model.mjs";
 import { acquirePlatformLock } from "./lib/platform-lock.mjs";
 import { parseV2Result, V2_RESULT_PREFIX } from "./lib/result-line.mjs";
@@ -115,6 +115,7 @@ const header = [
   `const platform = ${JSON.stringify(platform)};`,
   `const phase = ${JSON.stringify(phase)};`,
   `const taskName = ${JSON.stringify(process.env.VIDEO_PUBLISHER_V2_TASK_NAME || `video publisher v2 ${platform} ${taskSuffix}`)};`,
+  `const profileId = ${JSON.stringify(process.env.VIDEO_PUBLISHER_V2_PROFILE_ID || "")};`,
   `const taskSpaceRef = ${JSON.stringify(taskSpaceRef)};`,
   `const packagePath = ${JSON.stringify(packagePath)};`,
   `const pkg = ${JSON.stringify({ ...pkg, cover: coverForPlatform(pkg, platform) })};`,
@@ -131,31 +132,29 @@ const fragments = [
   fs.readFileSync(path.join(DIR, "platforms", "dispatch.mjs"), "utf8"),
 ].join("\n\n");
 
-const publisherLockDirectory = resolvePublisherLockDirectory();
-const inheritedPublisherToken = process.env.VIDEO_PUBLISHER_V2_PUBLISHER_LOCK_TOKEN || "";
-const releasePublisherLock = inheritedPublisherToken
-  ? (assertJobLockOwner(publisherLockDirectory, inheritedPublisherToken), () => {})
-  : acquireJobLock(publisherLockDirectory, {
-    jobId: `direct-${platform}-${phase}`,
-    packagePath,
-    scope: "publisher",
-  });
-const activePublisherToken = inheritedPublisherToken || releasePublisherLock.token;
+const jobLockDirectory = process.env.VIDEO_PUBLISHER_V2_JOB_LOCK_DIR || "";
+const inheritedJobToken = process.env.VIDEO_PUBLISHER_V2_JOB_LOCK_TOKEN || "";
+if (jobLockDirectory || inheritedJobToken) {
+  assertJobLockOwner(jobLockDirectory, inheritedJobToken);
+}
 let releasePlatformLock = () => {};
 let execution;
 try {
   releasePlatformLock = acquirePlatformLock(platform, phase);
   try {
-    execution = await runEgo(fragments, pid => registerJobLockMember(publisherLockDirectory, activePublisherToken, {
-      pid,
-      role: `${platform}:${phase}:ego`,
-    }));
+    execution = await runEgo(fragments, pid => (
+      jobLockDirectory && inheritedJobToken
+        ? registerJobLockMember(jobLockDirectory, inheritedJobToken, {
+          pid,
+          role: `${platform}:${phase}:ego`,
+        })
+        : () => {}
+    ));
   } catch (error) {
     execution = { code: 1, stdout: "", stderr: String(error?.stack || error) };
   }
 } finally {
   releasePlatformLock();
-  releasePublisherLock();
 }
 const combined = `${execution.stdout}\n${execution.stderr}`;
 let result;

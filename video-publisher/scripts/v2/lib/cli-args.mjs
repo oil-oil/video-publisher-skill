@@ -19,6 +19,8 @@ const VALUE_FLAGS = new Set([
   "--cleanup-name",
   "--cleanup-prefix",
   "--operation",
+  "--profile",
+  "--profile-id",
   "--await-cover",
   "--await-cover-timeout",
 ]);
@@ -47,6 +49,7 @@ export function parsePublisherArgs(argv, context) {
     spacePrefix: "video publisher v2",
     spaceName: "",
     spaceSuffix: "",
+    profileId: "",
     cleanupNames: ["oil-collect-publish"],
     cleanupPrefixes: [],
     packagePath: "",
@@ -81,6 +84,7 @@ export function parsePublisherArgs(argv, context) {
       else if (arg === "--space-prefix") options.spacePrefix = value;
       else if (arg === "--space-name") options.spaceName = value.trim();
       else if (arg === "--space-suffix") options.spaceSuffix = value.trim();
+      else if (arg === "--profile" || arg === "--profile-id") options.profileId = value.trim();
       else if (arg === "--check-concurrency") options.checkConcurrency = positive(value, arg);
       else if (arg === "--upload-concurrency") options.uploadConcurrency = positive(value, arg);
       else if (arg === "--await-cover") options.awaitCoverPath = path.resolve(value);

@@ -40,32 +40,81 @@ function failedGate(evidence = {}, extra = {}) {
   return { ok: false, evidence, ...extra };
 }
 
+async function resolveRequestedProfileId() {
+  const requested = String(typeof profileId !== 'undefined' ? profileId : '').trim();
+  if (!requested) return '';
+  if (typeof profiles !== 'function') {
+    throw new Error(`Ego Lite runtime does not expose profiles() for requested profile: ${requested}`);
+  }
+  const available = await profiles();
+  const match = (available || []).find(item => item?.id === requested || item?.name === requested);
+  if (!match?.id) {
+    const names = (available || []).map(item => `${item?.id}(${item?.name})`).join(', ');
+    throw new Error(`Requested Ego Lite profile not found: ${requested}; available: ${names || 'none'}`);
+  }
+  return match.id;
+}
+
+async function openSpaceInProfile(targetName, resolvedProfileId) {
+  if (!resolvedProfileId) return await useOrCreateTaskSpace(targetName);
+  const created = await taskSpace(targetName, { profileId: resolvedProfileId });
+  const space = await useOrCreateTaskSpace(created.spaceId);
+  if (space?.profileId && space.profileId !== resolvedProfileId) {
+    throw new Error(`Created Ego Lite task space ${created.spaceId} bound to wrong profile ${space.profileId}; expected ${resolvedProfileId}`);
+  }
+  return space;
+}
+
 async function selectTaskSpace() {
   const raw = String(taskSpaceRef || '').trim();
   const ref = raw && /^\d+$/.test(raw) ? Number(raw) : (raw || taskName);
+  const resolvedProfileId = await resolveRequestedProfileId();
   try {
-    activeTaskSpace = await useOrCreateTaskSpace(ref);
-    const identityMismatch = typeof ref === 'number'
+    activeTaskSpace = typeof ref === 'number'
+      ? await useOrCreateTaskSpace(ref)
+      : (resolvedProfileId ? await openSpaceInProfile(ref, resolvedProfileId) : await useOrCreateTaskSpace(ref));
+    const nameMismatch = typeof ref === 'number'
       && Boolean(taskName)
       && Boolean(activeTaskSpace?.name)
       && activeTaskSpace.name !== taskName;
+    const profileMismatch = Boolean(resolvedProfileId)
+      && Boolean(activeTaskSpace?.profileId)
+      && activeTaskSpace.profileId !== resolvedProfileId;
+    const identityMismatch = nameMismatch || profileMismatch;
     if (identityMismatch) {
       const conflictingTaskSpace = activeTaskSpace;
-      activeTaskSpace = await useOrCreateTaskSpace(taskName);
-      taskSpaceRecovery = {
-        recreated: true,
-        reason: 'task_space_identity_mismatch',
-        previousTaskSpaceId: ref,
-        previousTaskSpaceName: conflictingTaskSpace.name,
-        taskSpaceId: activeTaskSpace?.id ?? null,
-        taskSpaceName: activeTaskSpace?.name || taskName,
-      };
+      if (resolvedProfileId) {
+        activeTaskSpace = await openSpaceInProfile(taskName, resolvedProfileId);
+      } else {
+        activeTaskSpace = await useOrCreateTaskSpace(taskName);
+      }
+      taskSpaceRecovery = profileMismatch
+        ? {
+          recreated: true,
+          reason: 'task_space_profile_mismatch',
+          previousTaskSpaceId: ref,
+          previousTaskSpaceName: conflictingTaskSpace.name,
+          previousProfileId: conflictingTaskSpace.profileId ?? null,
+          taskSpaceId: activeTaskSpace?.id ?? null,
+          taskSpaceName: activeTaskSpace?.name || taskName,
+          profileId: activeTaskSpace?.profileId ?? (resolvedProfileId || null),
+        }
+        : {
+          recreated: true,
+          reason: 'task_space_identity_mismatch',
+          previousTaskSpaceId: ref,
+          previousTaskSpaceName: conflictingTaskSpace.name,
+          taskSpaceId: activeTaskSpace?.id ?? null,
+          taskSpaceName: activeTaskSpace?.name || taskName,
+        };
     }
   } catch (error) {
     const missingRecordedSpace = typeof ref === 'number' && /task space not found/i.test(String(error?.message || error));
     if (!missingRecordedSpace) throw error;
-    activeTaskSpace = await useOrCreateTaskSpace(taskName);
-    taskSpaceRecovery = { recreated: true, reason: 'task_space_not_found', previousTaskSpaceId: ref, taskSpaceId: activeTaskSpace?.id ?? null, taskSpaceName: activeTaskSpace?.name || taskName };
+    activeTaskSpace = resolvedProfileId
+      ? await openSpaceInProfile(taskName, resolvedProfileId)
+      : await useOrCreateTaskSpace(taskName);
+    taskSpaceRecovery = { recreated: true, reason: 'task_space_not_found', previousTaskSpaceId: ref, taskSpaceId: activeTaskSpace?.id ?? null, taskSpaceName: activeTaskSpace?.name || taskName, profileId: activeTaskSpace?.profileId ?? (resolvedProfileId || null) };
   }
   return activeTaskSpace;
 }
@@ -256,6 +305,8 @@ async function emitObservation(observation) {
     phase,
     taskSpaceId: activeTaskSpace?.id ?? null,
     taskSpace: activeTaskSpace?.name || taskName,
+    profileId: activeTaskSpace?.profileId ?? null,
+    profileName: activeTaskSpace?.profileName ?? null,
     taskSpaceRecovery,
     observedAt: new Date().toISOString(),
     finalPublishClicked: false,

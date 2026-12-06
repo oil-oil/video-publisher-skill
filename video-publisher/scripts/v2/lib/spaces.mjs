@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { decodeEgoOutput } from "./ego-output.mjs";
+import { isJobLockActive } from "./job-lock.mjs";
 
 export const IN_PROGRESS_STATUSES = ["running", "inspecting", "paused_user", "blocked"];
 export const LEGACY_COLLECT_SPACE = "oil-collect-publish";
@@ -34,7 +35,9 @@ export function collectCompletedSpaces(stateRoot, exceptJobId = "") {
   if (!stateRoot || !fs.existsSync(stateRoot)) return { ids, names };
   for (const entry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name === exceptJobId) continue;
-    const statePath = path.join(stateRoot, entry.name, "state.json");
+    const jobDir = path.join(stateRoot, entry.name);
+    if (isJobLockActive(jobDir)) continue;
+    const statePath = path.join(jobDir, "state.json");
     if (!fs.existsSync(statePath)) continue;
     try {
       const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
@@ -43,6 +46,31 @@ export function collectCompletedSpaces(stateRoot, exceptJobId = "") {
       ids.push(...retired.ids);
       names.push(...retired.names);
       if (state.keepSpace === true) continue;
+      const listed = collectJobSpaces(state, Object.keys(state.platforms || {}));
+      ids.push(...listed.ids);
+      names.push(...listed.names);
+    } catch {
+      // ignore unreadable leftover state
+    }
+  }
+  return { ids, names };
+}
+
+export function collectProtectedSpaces(stateRoot, exceptJobId = "") {
+  const ids = [];
+  const names = [];
+  if (!stateRoot || !fs.existsSync(stateRoot)) return { ids, names };
+  for (const entry of fs.readdirSync(stateRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name === exceptJobId) continue;
+    const jobDir = path.join(stateRoot, entry.name);
+    const lockActive = isJobLockActive(jobDir);
+    const statePath = path.join(jobDir, "state.json");
+    if (!fs.existsSync(statePath)) continue;
+    try {
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      const inProgress = lockActive || IN_PROGRESS_STATUSES.includes(state.status);
+      const kept = state.keepSpace === true && (state.status === "ready" || state.status === "inspected");
+      if (!inProgress && !kept) continue;
       const listed = collectJobSpaces(state, Object.keys(state.platforms || {}));
       ids.push(...listed.ids);
       names.push(...listed.names);
@@ -171,11 +199,18 @@ export function buildCleanupPlan(args, state, { complete, userControl, inputChan
   const stale = args.cleanupStaleSpaces
     ? collectCompletedSpaces(args.stateRoot, state.jobId || "")
     : { ids: [], names: [] };
+  const protectedOther = collectProtectedSpaces(args.stateRoot, state.jobId || "");
   const closeCurrent = shouldCloseCurrentSpaces(args, state, { complete, incomingInProgress });
   const selectedIds = new Set(selectedCurrent.ids);
   const selectedNames = new Set(selectedCurrent.names);
-  const keepIds = uniqueIds(allCurrent.ids.filter(id => !closeCurrent || !selectedIds.has(id)));
-  const keepNames = uniqueNames(allCurrent.names.filter(name => !closeCurrent || !selectedNames.has(name)));
+  const keepIds = uniqueIds([
+    ...allCurrent.ids.filter(id => !closeCurrent || !selectedIds.has(id)),
+    ...protectedOther.ids,
+  ]);
+  const keepNames = uniqueNames([
+    ...allCurrent.names.filter(name => !closeCurrent || !selectedNames.has(name)),
+    ...protectedOther.names,
+  ]);
   const protectedNames = new Set(keepNames);
   const closeNames = uniqueNames([
     ...(closeCurrent ? selectedCurrent.names : []),

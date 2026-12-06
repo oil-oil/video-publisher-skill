@@ -858,34 +858,72 @@ test("two publishers for the same job produce one winner and one immediate refus
   assert.equal(fs.existsSync(path.join(root,"shared-job","orchestrator.lock")),false);
 });
 
-test("two different jobs under different state roots cannot split platform ownership", async () => {
-  const root=await fs.promises.mkdtemp(path.join(os.tmpdir(),"video-publisher-v2-global-lock-test-"));
+test("two different jobs run concurrently across platforms without a global publisher lock", async () => {
+  const root=await fs.promises.mkdtemp(path.join(os.tmpdir(),"video-publisher-v2-concurrent-jobs-test-"));
+  const lockRoot=path.join(root,"locks");
   const configPath=path.join(root,"config.json");
   const log=path.join(root,"events.ndjson");
-  await fs.promises.writeFile(configPath,JSON.stringify({schemaVersion:1,onboarding:{completed:true},sourceDirectory:root,defaultPlatforms:["xiaohongshu"],declarations:{originalityPolicy:"all_videos_original"},execution:{checkConcurrency:1,uploadConcurrency:1}}));
+  const cleanupLog=path.join(root,"cleanup.log");
+  await fs.promises.writeFile(configPath,JSON.stringify({schemaVersion:1,onboarding:{completed:true},sourceDirectory:root,defaultPlatforms:["xiaohongshu","douyin","wechat_channels"],declarations:{originalityPolicy:"all_videos_original"},execution:{checkConcurrency:3,uploadConcurrency:3}}));
   const packagePaths=[];
-  for (const suffix of ["a","b"]) {
+  for (const [index, suffix] of ["a","b"].entries()) {
     const videoPath=path.join(root,`sample-${suffix}.mp4`);
     const packagePath=path.join(root,`package-${suffix}.json`);
-    await fs.promises.writeFile(videoPath,`test video fixture ${suffix}`);
-    await fs.promises.writeFile(packagePath,JSON.stringify({videoPath,title:`Global lock ${suffix}`,xhsTopics:["Test"],cover:{uploadCustomCover:false}}));
+    await fs.promises.writeFile(videoPath,mp4WithDuration(12 + index));
+    await fs.promises.writeFile(packagePath,JSON.stringify({videoPath,title:`Concurrent ${suffix}`,xhsTopics:["Test"],douyinTopics:["Test"],wechatDescription:`Concurrent ${suffix} #Test`,wechatTags:["Test"],cover:{uploadCustomCover:false}}));
     packagePaths.push(packagePath);
   }
-  const options={env:{...process.env,VIDEO_PUBLISHER_CONFIG:configPath,VIDEO_PUBLISHER_V2_RUNNER:path.join(DIR,"mock-runner.mjs"),VIDEO_PUBLISHER_V2_MOCK_LOG:log}};
-  const stateRootFor=jobId=>path.join(root,`state-${jobId}`);
-  const argsFor=(packagePath,jobId)=>[path.join(V2_DIR,"publisher.mjs"),packagePath,"global-lock","xiaohongshu","--job-id",jobId,"--state-root",stateRootFor(jobId)];
+  const options={env:{...process.env,VIDEO_PUBLISHER_CONFIG:configPath,VIDEO_PUBLISHER_V2_LOCK_ROOT:lockRoot,VIDEO_PUBLISHER_V2_RUNNER:path.join(DIR,"mock-runner.mjs"),VIDEO_PUBLISHER_V2_EGO_COMMAND:path.join(DIR,"mock-ego-cleanup.mjs"),VIDEO_PUBLISHER_V2_MOCK_LOG:log,VIDEO_PUBLISHER_V2_CLEANUP_LOG:cleanupLog,VIDEO_PUBLISHER_V2_MOCK_DELAYS:JSON.stringify({"douyin:upload":180,"wechat_channels:upload":180,"xiaohongshu:upload":20})}};
   const results=await Promise.all([
-    run(process.execPath,argsFor(packagePaths[0],"job-a"),options),
-    run(process.execPath,argsFor(packagePaths[1],"job-b"),options),
+    run(process.execPath,[path.join(V2_DIR,"publisher.mjs"),packagePaths[0],"parallel-a","douyin","wechat_channels","--job-id","job-a","--state-root",root],options),
+    run(process.execPath,[path.join(V2_DIR,"publisher.mjs"),packagePaths[1],"parallel-b","xiaohongshu","--job-id","job-b","--state-root",root],options),
   ]);
-  assert.deepEqual(results.map(item=>item.code).sort(),[0,1]);
-  const winner=results.find(item=>item.code===0);
-  const refused=results.find(item=>item.code===1);
-  assert.equal(JSON.parse(winner.stdout).ready,true);
-  assert.match(refused.stderr,/Another video publishing job is already running/);
-  const stateFiles=["job-a","job-b"].filter(jobId=>fs.existsSync(path.join(stateRootFor(jobId),jobId,"state.json")));
-  assert.equal(stateFiles.length,1,"the refused job must not write state");
-  assert.equal(fs.existsSync(path.join(process.env.VIDEO_PUBLISHER_V2_LOCK_ROOT,"publisher","orchestrator.lock")),false);
+  assert.deepEqual(results.map(item=>item.code),[0,0],results.map(item=>item.stderr).join("\n"));
+  assert.equal(JSON.parse(results[0].stdout).ready,true);
+  assert.equal(JSON.parse(results[1].stdout).ready,true);
+  const stateA=JSON.parse(await fs.promises.readFile(path.join(root,"job-a","state.json"),"utf8"));
+  const stateB=JSON.parse(await fs.promises.readFile(path.join(root,"job-b","state.json"),"utf8"));
+  assert.equal(stateA.status,"ready");
+  assert.equal(stateB.status,"ready");
+  assert.equal(fs.existsSync(path.join(lockRoot,"publisher")),false);
+  assert.equal(fs.existsSync(path.join(root,"job-a","orchestrator.lock")),false);
+  assert.equal(fs.existsSync(path.join(root,"job-b","orchestrator.lock")),false);
+  if (fs.existsSync(cleanupLog)) {
+    const script=await fs.promises.readFile(cleanupLog,"utf8");
+    const closedNames=closeNamesFromLog(script);
+    assert.equal(closedNames.includes(stateA.platforms.douyin.taskSpaceName),false);
+    assert.equal(closedNames.includes(stateA.platforms.wechat_channels.taskSpaceName),false);
+    assert.equal(closedNames.includes(stateB.platforms.xiaohongshu.taskSpaceName),false);
+  }
+});
+
+test("two different jobs under different state roots run concurrently without global lock", async () => {
+  const root=await fs.promises.mkdtemp(path.join(os.tmpdir(),"video-publisher-v2-multi-root-test-"));
+  const lockRoot=path.join(root,"locks");
+  const configPath=path.join(root,"config.json");
+  const log=path.join(root,"events.ndjson");
+  await fs.promises.writeFile(configPath,JSON.stringify({schemaVersion:1,onboarding:{completed:true},sourceDirectory:root,defaultPlatforms:["xiaohongshu","douyin"],declarations:{originalityPolicy:"all_videos_original"},execution:{checkConcurrency:1,uploadConcurrency:1}}));
+  const packagePaths=[];
+  for (const [index, suffix] of ["a","b"].entries()) {
+    const videoPath=path.join(root,`sample-${suffix}.mp4`);
+    const packagePath=path.join(root,`package-${suffix}.json`);
+    await fs.promises.writeFile(videoPath,mp4WithDuration(12 + index));
+    await fs.promises.writeFile(packagePath,JSON.stringify({videoPath,title:`Multi root ${suffix}`,xhsTopics:["Test"],douyinTopics:["Test"],cover:{uploadCustomCover:false}}));
+    packagePaths.push(packagePath);
+  }
+  const options={env:{...process.env,VIDEO_PUBLISHER_CONFIG:configPath,VIDEO_PUBLISHER_V2_LOCK_ROOT:lockRoot,VIDEO_PUBLISHER_V2_RUNNER:path.join(DIR,"mock-runner.mjs"),VIDEO_PUBLISHER_V2_MOCK_LOG:log}};
+  const stateRootFor=jobId=>path.join(root,`state-${jobId}`);
+  const argsFor=(packagePath,jobId,platform)=>[path.join(V2_DIR,"publisher.mjs"),packagePath,"multi-root",platform,"--job-id",jobId,"--state-root",stateRootFor(jobId)];
+  const results=await Promise.all([
+    run(process.execPath,argsFor(packagePaths[0],"job-a","douyin"),options),
+    run(process.execPath,argsFor(packagePaths[1],"job-b","xiaohongshu"),options),
+  ]);
+  assert.deepEqual(results.map(item=>item.code),[0,0],results.map(item=>item.stderr).join("\n"));
+  assert.equal(JSON.parse(results[0].stdout).ready,true);
+  assert.equal(JSON.parse(results[1].stdout).ready,true);
+  assert.equal(fs.existsSync(path.join(stateRootFor("job-a"),"job-a","state.json")),true);
+  assert.equal(fs.existsSync(path.join(stateRootFor("job-b"),"job-b","state.json")),true);
+  assert.equal(fs.existsSync(path.join(lockRoot,"publisher")),false);
 });
 
 test("await-cover overlaps video upload with cover generation and unblocks per-platform aspects in a single pass", async () => {

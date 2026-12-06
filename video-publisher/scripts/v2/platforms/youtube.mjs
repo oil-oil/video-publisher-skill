@@ -122,10 +122,15 @@ async function inspectYoutube() {
     }
     const byIdOrText = (selector, pattern) => scope.querySelector(selector)
       || [...scope.querySelectorAll('ytcp-checkbox-lit, tp-yt-paper-checkbox, ytcp-form-checkbox')].find(element => pattern.test(compact(element.parentElement?.innerText || element.innerText || element.textContent || '')))
-    const paidPromotionControl = byIdOrText('#paid-promotion', /付费宣传|Paid promotion/i)
+    const paidPromotionHasRadio = Boolean(scope.querySelector('tp-yt-paper-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY"], tp-yt-paper-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NO"], ytcp-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY"], ytcp-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NO"]'))
+    const paidPromotionYes = radioChecked(['VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY', 'VIDEO_PAID_PRODUCT_PLACEMENT_YES', 'PAID_PROMOTION_YES'])
+    const paidPromotionNo = radioChecked(['VIDEO_PAID_PRODUCT_PLACEMENT_NO', 'PAID_PROMOTION_NO'])
+    const paidPromotionControl = paidPromotionHasRadio ? null : byIdOrText('#paid-promotion', /付费宣传|Paid promotion/i)
     const allowEmbeddingControl = byIdOrText('#allow-embedding', /允许嵌入|Allow embedding/i)
     const notifySubscribersControl = byIdOrText('#notify-subscribers', /通知订阅者|Notify subscribers/i)
-    const paidPromotion = checked(paidPromotionControl)
+    const paidPromotion = paidPromotionHasRadio
+      ? (paidPromotionYes ? true : paidPromotionNo ? false : null)
+      : checked(paidPromotionControl)
     const allowEmbedding = checked(allowEmbeddingControl)
     const notifySubscribers = checked(notifySubscribersControl)
 
@@ -149,9 +154,10 @@ async function inspectYoutube() {
     const visibility = privateRadio ? 'private' : unlistedRadio ? 'unlisted' : publicRadio ? 'public' : ''
     const visibilityReady = Boolean(scope.querySelector('tp-yt-paper-radio-button[name="PRIVATE"], ytcp-radio-button[name="PRIVATE"]'))
 
-    const thumbnailUrls = [...scope.querySelectorAll('ytcp-video-still-editor img, ytcp-thumbnails-compact-editor img, #custom-thumbnail img, ytcp-thumbnail-uploader img')]
+    const thumbnailUrls = [...scope.querySelectorAll('ytcp-video-still-editor img, ytcp-thumbnails-compact-editor img, ytcp-video-custom-still-editor img, ytcp-video-thumbnail-editor img, #custom-thumbnail img, ytcp-thumbnail-uploader img')]
+      .filter(image => image.naturalWidth > 0 || /ytimg\.com|googleusercontent\.com/i.test(image.currentSrc || image.getAttribute('src') || ''))
       .map(image => image.currentSrc || image.getAttribute('src') || '')
-      .filter(url => /^https?:/i.test(url))
+      .filter(url => /^https?:/i.test(url) && !/studio\.youtube\.com\/channel\//i.test(url))
     const thumbnailInput = [...scope.querySelectorAll('ytcp-thumbnail-uploader input[type="file"], #custom-thumbnail input[type="file"], input[type="file"][accept*="image"]')][0] || null
     const videoInput = selectedVideoInput
 
@@ -908,7 +914,16 @@ async function ensureYoutubeMetadata(before) {
   if (actions.audience && !actions.audience.ok) {
     return { ok: false, actions, current: await inspectYoutube(), blocker: typedBlocker('ACTION_FAILED', actions.audience.reason) };
   }
-  actions.paidPromotion = await ensureYoutubeCheckbox('#paid-promotion', /付费宣传|Paid promotion/i, youtubePaidPromotion, 'set YouTube paid promotion');
+  const hasPaidPromotionRadio = await js(String.raw`(() => Boolean(document.querySelector('ytcp-uploads-dialog tp-yt-paper-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY"], ytcp-uploads-dialog tp-yt-paper-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NO"], ytcp-uploads-dialog ytcp-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY"], ytcp-uploads-dialog ytcp-radio-button[name="VIDEO_PAID_PRODUCT_PLACEMENT_NO"]')))()`);
+  actions.paidPromotion = hasPaidPromotionRadio
+    ? await ensureYoutubeRadio(
+        youtubePaidPromotion
+          ? ['VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY', 'VIDEO_PAID_PRODUCT_PLACEMENT_YES', 'PAID_PROMOTION_YES']
+          : ['VIDEO_PAID_PRODUCT_PLACEMENT_NO', 'PAID_PROMOTION_NO'],
+        youtubePaidPromotion ? /包含付费宣传|contains paid promotion/i : /不包含付费宣传|does not contain paid promotion/i,
+        'set YouTube paid promotion',
+      )
+    : await ensureYoutubeCheckbox('#paid-promotion', /付费宣传|Paid promotion/i, youtubePaidPromotion, 'set YouTube paid promotion');
   if (!actions.paidPromotion.ok) {
     return { ok: false, actions, current: await inspectYoutube(), blocker: typedBlocker('SELECTOR_DRIFT', actions.paidPromotion.reason, { retryable: true }) };
   }
@@ -996,13 +1011,17 @@ async function uploadYoutubeThumbnail() {
       const uploader = dialog?.querySelector('ytcp-thumbnail-uploader')
       const input = uploader?.querySelector('input[type="file"]')
       if (!uploader) return { ok: false, reason: 'youtube thumbnail uploader missing' }
-      if (!input?.files?.length && uploader.selected === true) {
-        return { ok: true, component: true, alreadyStarted: true }
+      const editorText = String(dialog?.querySelector('ytcp-video-thumbnail-editor')?.innerText || uploader.innerText || '')
+      const uploaderSelected = uploader.selected === true || uploader.hasAttribute('selected') || /Selected/i.test(String(uploader.className || ''))
+      const uploadingNow = /正在上传|Uploading/i.test(editorText)
+      if (!input?.files?.length) {
+        return { ok: true, component: true, alreadyStarted: true, uploaderSelected, uploadingNow }
       }
-      if (!input?.files?.length) return { ok: false, reason: 'youtube thumbnail file selection missing' }
-      if (typeof uploader.onFileLoaderChange !== 'function') return { ok: false, reason: 'youtube thumbnail upload handler missing' }
-      uploader.onFileLoaderChange({ target: input, currentTarget: input })
-      return { ok: true, component: true }
+      if (typeof uploader.onFileLoaderChange === 'function') {
+        uploader.onFileLoaderChange({ target: input, currentTarget: input })
+        return { ok: true, component: true }
+      }
+      return { ok: true, component: true, nativeHandled: true }
     })()`);
     if (!started.ok) return started;
   }

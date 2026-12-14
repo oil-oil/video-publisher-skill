@@ -38,6 +38,14 @@ The verifier must prove:
 
 Do not insert `.tiptap-topic` HTML manually.
 
+## Body Prose
+
+The body is optional and comes only from `xhsDescription`. Body and topics share one editor, so they are rebuilt together: clear the editor, insert the body one line at a time through CDP `Input.insertText` with a real Enter after each line, then add the topic entities. The Enter after the last line leaves the caret on a fresh line, so every topic entity follows the body.
+
+When a body is requested, the `description` gate requires both that the editor's prose outside topic entities equals the body after whitespace normalization, and that the text between the editor start and the first topic entity equals it too. Body text that landed after the topics therefore fails the gate and triggers a whole rebuild. Without a requested body the gate passes and prose is not judged, which preserves the earlier behavior.
+
+Reject inline hashtags in `xhsDescription` during package preflight; topics must be real entities from `xhsTopics`.
+
 ## Original Declaration
 
 Open `内容设置`, enable `原创声明`, accept the agreement checkbox when a dialog appears, and click the dialog’s `声明原创` control. That dialog control is not the final publish button.
@@ -61,6 +69,7 @@ authenticated
 correct draft identity
 video fully uploaded
 exact title
+exact body ahead of the topic entities when `xhsDescription` is set
 exact topic entities with no plain residue
 原创声明 enabled
 custom 3:4 receipt when enabled, otherwise default cover state

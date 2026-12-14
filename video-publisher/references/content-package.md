@@ -13,7 +13,7 @@
 
 `videoPath` 必须是本地绝对路径，`title` 必须存在。JSON 中的 `\n` 编码在解析后必须成为真实换行，不能把反斜杠和字母 `n` 当作正文保存。
 
-oil 默认只写标题和 tags。不要为小红书、抖音、B 站或视频号另写介绍正文。平台校验若要求 description，填标题，或标题加一行 tags。
+默认只写标题和 tags，不主动写正文；平台若必填 description 就填标题或加 tags。用户提供某平台正文时原样写入对应字段；小红书用 `xhsDescription`，省略则只写话题。
 
 ## 五平台基础示例
 
@@ -46,6 +46,7 @@ oil 默认只写标题和 tags。不要为小红书、抖音、B 站或视频号
 
 ```text
 xhsTitle | xiaohongshuTitle：可选标题覆盖
+xhsDescription | xiaohongshuDescription：可选正文（不回退 `description`），在话题前，禁 hashtag；与话题合计 ≤1000 code point
 xhsTopics：至少一个真实话题标签，不得包含半角点 `.`
 ```
 

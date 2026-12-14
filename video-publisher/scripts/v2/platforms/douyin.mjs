@@ -37,6 +37,8 @@ async function inspectDouyin() {
     const tokenCounts=Object.fromEntries(requestedTopics.map(tag=>[tag,entityNames.filter(name=>name===normalizeTopic(tag)).length]))
     const selected = requestedTopics.filter(tag=>tokenCounts[tag]===1)
     const duplicates = requestedTopics.filter(tag=>tokenCounts[tag]>1)
+    const requestedNormalized = requestedTopics.map(normalizeTopic)
+    const unexpected = [...new Set(entityNames.filter(name=>!requestedNormalized.includes(name)))]
     const clone = editor?.cloneNode(true)
     clone?.querySelectorAll('[data-mention], [data-fake-text], [class*="mention"], [class*="topic"], [class*="hash"]').forEach(el=>el.remove())
     let proseRaw=String(clone?.innerText||clone?.textContent||'').replace(/\u200b/g,' ')
@@ -52,7 +54,7 @@ async function inspectDouyin() {
     const resumeDialog = /你还有上次未发布的视频|是否继续编辑/.test(text)
     const identityEmpty = !title && !editorText
     const knownMisroutedInput = title === String(expectedTitle + expectedDescription).slice(0, 30)
-    const identityMatches = title === expectedTitle || editorText.includes(expectedDescription) || identityEmpty || knownMisroutedInput
+    const identityMatches = title === expectedTitle || editorText.includes(expectedProse) || identityEmpty || knownMisroutedInput
     const toutiaoLabel = [...document.querySelectorAll('div,span')]
       .map(el=>({el,text:compact(el.innerText||el.textContent||''),r:el.getBoundingClientRect()}))
       .filter(item=>item.text==='今日头条'&&item.r.width>20&&item.r.height>12)
@@ -78,7 +80,7 @@ async function inspectDouyin() {
     const dialogs=[...document.querySelectorAll('[role="dialog"],.semi-modal,[class*="modal-mask"],[class*="dialog-mask"]')]
       .map(el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {text:compact(el.innerText||el.textContent||'').slice(0,500),cls:String(el.className||''),w:r.width,h:r.height,display:s.display,visibility:s.visibility,opacity:s.opacity}})
       .filter(item=>item.w>20&&item.h>20&&item.display!=='none'&&item.visibility!=='hidden'&&!/animate-hide|leave-active/.test(item.cls))
-    return {text:text.slice(0,2800),title,editorText,prose,selected,plainResidue,duplicates,tokenCounts,uploadSucceeded,uploading,uploadFailed,loginRequired,resumeDialog,identityMatches,identityEmpty,knownMisroutedInput,syncOn,syncFound:Boolean(sync),syncRadiosFound:syncRadios.length>0,publishSettingsVisible,noSyncChecked,simultaneousChecked,topicControlReady,earlyMutationReady,titleInputReady:visible(titleInput),editorReady:visible(editor),settingsReady:syncRadios.length>0||publishSettingsVisible,coverUrls,dialogs}
+    return {text:text.slice(0,2800),title,editorText,prose,selected,plainResidue,duplicates,unexpected,tokenCounts,uploadSucceeded,uploading,uploadFailed,loginRequired,resumeDialog,identityMatches,identityEmpty,knownMisroutedInput,syncOn,syncFound:Boolean(sync),syncRadiosFound:syncRadios.length>0,publishSettingsVisible,noSyncChecked,simultaneousChecked,topicControlReady,earlyMutationReady,titleInputReady:visible(titleInput),editorReady:visible(editor),settingsReady:syncRadios.length>0||publishSettingsVisible,coverUrls,dialogs}
   })(${JSON.stringify(douyinTitle)}, ${JSON.stringify(douyinDescription)}, ${JSON.stringify(douyinTopics)})`);
   const buttons = await inspectFinalButtons(/^发布$/);
   const finalButton = buttons.find(button=>button.buttonish) || buttons[0] || null;
@@ -95,8 +97,8 @@ async function inspectDouyin() {
       draftIdentity: state.identityMatches ? okGate({empty:state.identityEmpty,title:state.title,recovery:state.knownMisroutedInput?'known_title_body_input_misroute':null}) : failedGate({foreign:true,title:state.title,editorText:state.editorText}),
       video: state.uploadSucceeded && !state.uploading && !state.uploadFailed ? okGate({stable:true}) : failedGate({uploaded:state.uploadSucceeded,uploading:state.uploading,failed:state.uploadFailed,resumeDialog:state.resumeDialog}),
       title: state.title===douyinTitle ? okGate({expected:douyinTitle,actual:state.title}) : failedGate({expected:douyinTitle,actual:state.title}),
-      description: state.prose===douyinDescription ? okGate({expected:douyinDescription,actual:state.prose}) : failedGate({expected:douyinDescription,actual:state.prose,editorText:state.editorText}),
-      tags: state.selected.length===douyinTopics.length&&!state.plainResidue.length&&!state.duplicates.length ? okGate({requested:douyinTopics,selected:state.selected,tokenCounts:state.tokenCounts}) : failedGate({requested:douyinTopics,selected:state.selected,plainResidue:state.plainResidue,duplicates:state.duplicates,tokenCounts:state.tokenCounts,editorText:state.editorText}),
+      description: state.prose===compactText(douyinDescription) ? okGate({expected:douyinDescription,actual:state.prose}) : failedGate({expected:douyinDescription,actual:state.prose,editorText:state.editorText}),
+      tags: state.selected.length===douyinTopics.length&&!state.plainResidue.length&&!state.duplicates.length&&!state.unexpected.length ? okGate({requested:douyinTopics,selected:state.selected,tokenCounts:state.tokenCounts}) : failedGate({requested:douyinTopics,selected:state.selected,plainResidue:state.plainResidue,duplicates:state.duplicates,unexpected:state.unexpected,tokenCounts:state.tokenCounts,editorText:state.editorText}),
       settings: (state.noSyncChecked||(!state.syncRadiosFound&&state.publishSettingsVisible))&&!state.syncOn&&!state.simultaneousChecked ? okGate({simultaneousPublish:false,toutiaoSync:false,syncControlsAbsent:!state.syncRadiosFound}) : failedGate({simultaneousPublish:state.simultaneousChecked,noSyncChecked:state.noSyncChecked,toutiaoSync:state.syncOn,syncFound:state.syncFound}),
       cover: coverReceiptOk||defaultCoverOk ? okGate({custom:douyinCustomCover,urls:state.coverUrls,receipt}) : failedGate({custom:douyinCustomCover,urls:state.coverUrls,receipt,reason:douyinCustomCover&&!receipt?'custom cover receipt missing':'cover not verified'}),
       noBlockingDialog: state.dialogs.length===0 ? okGate({active:[]}) : failedGate({active:state.dialogs}),
@@ -291,6 +293,12 @@ async function clearAndFillDouyinBody() {
     try{await click([located.point.x,located.point.y],{label:'focus douyin body'})}catch(error){return {ok:false,reason:String(error?.message||error)}}
     const selected=await js(String.raw`(() => {const editor=document.querySelector('#vp2-douyin-editor');if(!editor)return{ok:false,reason:'douyin editor lost while selecting body'};editor.focus();const selection=window.getSelection(),range=document.createRange();range.selectNodeContents(editor);selection.removeAllRanges();selection.addRange(range);const active=document.activeElement;return{ok:active===editor||editor.contains(active),activeTag:active?.tagName||'',activeId:active?.id||''}})()`);
     if(!selected.ok)return {ok:false,reason:'douyin description editor did not retain selection focus',evidence:selected};
+    // A DOM range alone is not always adopted by the editor model: with a multi-line body the
+    // following Backspace removed a single character at the click caret instead of the selection.
+    // Issue the native select-all editing command as well and let the selection settle first.
+    await cdp('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'a',code:'KeyA',windowsVirtualKeyCode:65,commands:['selectAll']}).catch(()=>{});
+    await cdp('Input.dispatchKeyEvent',{type:'keyUp',key:'a',code:'KeyA',windowsVirtualKeyCode:65}).catch(()=>{});
+    await wait(.35);
     await pressKey('Backspace').catch(()=>{});await wait(.7);
     located=await locateDouyinEditor();if(!String(located.text||'').replace(/[\s\u200b]/g,''))break;
   }
@@ -308,7 +316,12 @@ async function inspectDouyinTrailingPlainText() {
     const walker=document.createTreeWalker(editor,NodeFilter.SHOW_TEXT);let node,lastPlain=null
     while((node=walker.nextNode())){if(!node.parentElement?.closest('[data-mention], [contenteditable="false"]')&&String(node.nodeValue||'').replace(/\u200b/g,'').length)lastPlain=node}
     let value=String(lastPlain?.nodeValue||'').replace(/\u200b/g,'')
+    // A multi-line description is rendered as one text node per line, so the tail node
+    // starts with only the last line. Isolate the topic query from that line as well.
+    const descriptionLines=String(expectedDescription||'').split('\n').map(line=>line.trim()).filter(Boolean)
+    const lastDescriptionLine=descriptionLines.length>1?descriptionLines[descriptionLines.length-1]:''
     if(expectedDescription&&value.startsWith(expectedDescription))value=value.slice(expectedDescription.length)
+    else if(lastDescriptionLine&&value.startsWith(lastDescriptionLine))value=value.slice(lastDescriptionLine.length)
     const entities=[...editor.querySelectorAll('[data-mention="#"], [data-mention="activity"]')].map(el=>String(el.innerText||el.textContent||'').replace(/[\s\u200b\u00a0]+/g,'').replace(/^#/,'').toLowerCase()).filter(Boolean)
     return {ok:true,value,trimmed:value.trim(),entities,editorText:String(editor.innerText||editor.textContent||'')}
   })(${JSON.stringify(douyinDescription)})`);
@@ -354,11 +367,24 @@ async function addDouyinTopic(tag) {
   const findRow=()=>js(String.raw`((tag) => {
     const c=v=>String(v||'').replace(/\s+/g,' ').trim();const expected='#'+String(tag).toLowerCase();
     const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
-    const direct=[...document.querySelectorAll('[class*="mention-suggest-item-container"]')].filter(visible).map(el=>({el,text:c(el.innerText||el.textContent||''),r:el.getBoundingClientRect()})).filter(item=>item.r.height>20&&item.r.height<90&&item.r.width>150&&(item.text.toLowerCase()===expected||item.text.toLowerCase().startsWith(expected+' ')));
+    // With only two or three suggestions the shared container is shorter than the row height
+    // bound and its text starts with the first topic, so it used to pass as a row; its centre
+    // then lands on a neighbouring suggestion. A real row carries exactly one topic.
+    const single=text=>(text.match(/#/g)||[]).length===1;
+    const direct=[...document.querySelectorAll('[class*="mention-suggest-item-container"]')].filter(visible).map(el=>({el,text:c(el.innerText||el.textContent||''),r:el.getBoundingClientRect()})).filter(item=>item.r.height>20&&item.r.height<90&&item.r.width>150&&single(item.text)&&(item.text.toLowerCase()===expected||item.text.toLowerCase().startsWith(expected+' ')));
     const containers=[...document.querySelectorAll('.mention-suggest-mount-dom')].filter(visible);
-    const legacy=containers.flatMap(container=>[...container.querySelectorAll('*')]).map(el=>({el,text:c(el.innerText||el.textContent||''),r:el.getBoundingClientRect()})).filter(item=>item.r.height>20&&item.r.height<90&&item.r.width>150&&(item.text.toLowerCase()===expected||item.text.toLowerCase().startsWith(expected+' ')));
+    const legacy=containers.flatMap(container=>[...container.querySelectorAll('*')]).map(el=>({el,text:c(el.innerText||el.textContent||''),r:el.getBoundingClientRect()})).filter(item=>item.r.height>20&&item.r.height<90&&item.r.width>150&&single(item.text)&&(item.text.toLowerCase()===expected||item.text.toLowerCase().startsWith(expected+' ')));
     const item=(direct.length?direct:legacy).sort((a,b)=>a.text.length-b.text.length||a.r.width*a.r.height-b.r.width*b.r.height)[0];
     return item?{x:item.r.left+Math.min(56,item.r.width/3),y:item.r.top+item.r.height/2,text:item.text,direct:direct.includes(item)}:null;
+  })(${JSON.stringify(queryTag)})`);
+  const clickExactLeaf=()=>js(String.raw`((tag) => {
+    const c=v=>String(v||'').replace(/[\s\u200b]+/g,'').toLowerCase();const expected=[c(tag),'#'+c(tag)];
+    const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
+    const scopes=[...document.querySelectorAll('[class*="mention-suggest-item-container"],.mention-suggest-mount-dom')].filter(visible);
+    const leaves=[...new Set(scopes.flatMap(scope=>[scope,...scope.querySelectorAll('*')]))].filter(el=>el.childElementCount===0&&visible(el)&&expected.includes(c(el.textContent)));
+    if(leaves.length!==1)return {ok:false,reason:'douyin exact topic leaf missing or ambiguous',count:leaves.length};
+    const el=leaves[0];for(const type of ['mousedown','mouseup','click'])el.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,view:window}));
+    return {ok:true,text:el.textContent};
   })(${JSON.stringify(queryTag)})`);
   const attempts=[];
   for(let attempt=1;attempt<=3;attempt+=1){
@@ -395,16 +421,16 @@ async function addDouyinTopic(tag) {
     try{await click([row.x,row.y],{label:`commit douyin topic ${tag}`})}catch(error){return {ok:false,reason:String(error?.message||error),tag,attempts}}
     await wait(1.4);
     let state=await inspectDouyin();let committed=(state.gates.tags.evidence?.selected||[]).some(value=>normalizeDouyinTopic(value)===normalizeDouyinTopic(tag));
+    let via='row_click';
     if(!committed){
-      const refocused=await focusDouyinEditorEnd();
-      if(refocused.ok){
-        await pressKey('ArrowDown').catch(()=>{});await wait(.25);
-        await pressKey('Enter').catch(()=>{});await wait(1.2);
-        state=await inspectDouyin();committed=(state.gates.tags.evidence?.selected||[]).some(value=>normalizeDouyinTopic(value)===normalizeDouyinTopic(tag));
-      }
+      // A real click on the row can be swallowed by the suggestion popup. Never fall back to
+      // blind keyboard selection: ArrowDown plus Enter commits whichever row is first, which
+      // may be a longer neighbour such as a topic that only starts with the requested label.
+      // Invoke only the leaf whose own text is exactly the requested topic.
+      const leaf=await clickExactLeaf();
+      if(leaf.ok){via='exact_leaf';await wait(1.2);state=await inspectDouyin();committed=(state.gates.tags.evidence?.selected||[]).some(value=>normalizeDouyinTopic(value)===normalizeDouyinTopic(tag))}
     }
-    if(!committed){const retry=await findRow();if(retry){await click([retry.x,retry.y],{label:`retry douyin topic ${tag}`}).catch(()=>{});await wait(1.2);state=await inspectDouyin();committed=(state.gates.tags.evidence?.selected||[]).some(value=>normalizeDouyinTopic(value)===normalizeDouyinTopic(tag))}}
-    if(committed){await pressKey('ArrowRight').catch(()=>{});await cdp('Input.insertText',{text:' '}).catch(()=>{});await wait(.3);return {ok:true,text:row.text,attempts:[...attempts,{attempt,result:'committed'}]}}
+    if(committed){await pressKey('ArrowRight').catch(()=>{});await cdp('Input.insertText',{text:' '}).catch(()=>{});await wait(.3);return {ok:true,text:row.text,attempts:[...attempts,{attempt,result:'committed',via}]}}
     const cleanup=await removeDouyinTrailingTopicQuery(queryTag,committedBefore);
     attempts.push({attempt,result:'entity_not_committed',cleanup,evidence:state.gates.tags.evidence});
     if(!cleanup.ok)return {ok:false,reason:cleanup.reason,tag,attempts};
@@ -477,14 +503,20 @@ async function ensureDouyinMetadata(before) {
     if (!actions.title.ok) return { ok:false,actions,blocker:typedBlocker('ACTION_FAILED', actions.title.reason, { evidence: actions.title }) };
   }
   if (!(before.gates.description.ok && before.gates.tags.ok)) {
-    const recovered = await recoverDouyinTopicPrefix(before);
+    // An entity that was never requested cannot be removed safely in place, so it forces
+    // a full body rebuild instead of prefix recovery.
+    const unexpectedEntities = before.gates.tags.evidence?.unexpected || [];
+    const recovered = unexpectedEntities.length
+      ? { ok:false, recoverable:false, rebuild:true, reason:'douyin editor holds topic entities that were not requested', unexpected:unexpectedEntities }
+      : await recoverDouyinTopicPrefix(before);
     let startIndex = 0;
     if (recovered.ok) {
       actions.bodyRecovery = recovered;
       startIndex = recovered.nextIndex;
     } else {
       if (recovered.recoverable) return { ok:false,actions,blocker:typedBlocker('ACTION_FAILED', recovered.reason, { evidence: recovered }) };
-      if ((before.gates.tags.evidence?.selected||[]).length) return { ok:false,actions,blocker:typedBlocker('STATE_AMBIGUOUS', recovered.reason, { evidence: recovered }) };
+      if (!recovered.rebuild && (before.gates.tags.evidence?.selected||[]).length) return { ok:false,actions,blocker:typedBlocker('STATE_AMBIGUOUS', recovered.reason, { evidence: recovered }) };
+      if (recovered.rebuild) actions.bodyRebuild = recovered;
       actions.body = await clearAndFillDouyinBody();
       if (!actions.body.ok) return { ok:false,actions,blocker:typedBlocker('ACTION_FAILED', actions.body.reason) };
     }

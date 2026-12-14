@@ -38,10 +38,19 @@ test("Douyin preserves committed topic entities while retrying a failed tail que
   assert.match(cleanup, /expected\.startsWith\(initial\)/, "cleanup must prove the visible tail belongs to the missing topic");
   assert.match(cleanup, /entitiesUnchanged/, "cleanup must verify existing topic entities were preserved");
   assert.match(source, /value\.startsWith\(expectedDescription\)/, "the first topic query must be isolated from a shared description text node");
+  assert.match(source, /lastDescriptionLine&&value\.startsWith\(lastDescriptionLine\)/, "a multi-line description shares only its last line with the first topic query");
+  assert.match(source, /description: state\.prose===compactText\(douyinDescription\)/, "the description gate must compare whitespace-normalized prose on both sides");
   assert.match(add, /attempt<=3/, "suggestion lookup must use a finite retry bound");
   assert.match(add, /removeDouyinTrailingTopicQuery\(queryTag,committedBefore\)/, "a failed lookup must remove only its own plain query");
   assert.match(add, /querySelectorAll\('\[class\*=\"mention-suggest-item-container\"\]'\)/, "current Douyin must click the real suggestion row before falling back to descendants");
   assert.match(add, /direct\.length\?direct:legacy/, "legacy suggestion descendants remain a bounded fallback");
+  assert.doesNotMatch(add, /pressKey\('ArrowDown'\)|pressKey\('Enter'\)/, "a swallowed click must never fall back to blind keyboard selection of the first row");
+  assert.match(add, /el\.childElementCount===0&&visible\(el\)&&expected\.includes\(c\(el\.textContent\)\)/, "the fallback may only invoke the leaf whose own text is exactly the topic");
+  assert.match(add, /leaves\.length!==1/, "an ambiguous exact leaf must fail closed");
+  assert.match(add, /single=text=>\(text\.match\(\/#\/g\)\|\|\[\]\)\.length===1/, "a container that lists several topics must not pass as one suggestion row");
+  assert.equal((add.match(/single\(item\.text\)/g) || []).length, 2, "both the direct and the legacy row lookups must reject multi-topic containers");
+  assert.match(source, /!state\.unexpected\.length/, "an unrequested topic entity must fail the tags gate");
+  assert.match(source, /unexpectedEntities\.length/, "an unrequested topic entity must force a full body rebuild");
 });
 
 test("Douyin prefill requires live editable-upload evidence and defers covers", () => {
@@ -67,6 +76,24 @@ test("Xiaohongshu prefill requires live title and topic controls and defers righ
   assert.match(source, /controls: \{ title: visible\(titleInput\), topics:/);
   assert.match(prefill, /ensureXiaohongshuEarlyMetadata\(before\)/);
   assert.doesNotMatch(prefill, /ensureXhsOriginal|uploadXhsCover/);
+});
+
+test("Xiaohongshu writes the optional body before topics and verifies its position", () => {
+  const source = fs.readFileSync(path.join(PLATFORM_DIR, "xiaohongshu.mjs"), "utf8");
+  const start = source.indexOf("async function rebuildXhsTopics");
+  const end = source.indexOf("async function ensureXhsOriginal", start);
+  const topicFlow = source.slice(start, end);
+  const cleared = topicFlow.indexOf("document.execCommand('delete', false)");
+  const body = topicFlow.indexOf("await fillXhsDescription()");
+  const firstTopic = topicFlow.indexOf("topicButton.click()");
+  assert.ok(cleared >= 0 && body > cleared && firstTopic > body, "the body must be written after the clear and before the first topic");
+  assert.match(source, /const xhsDescription = String\(pkg\.xhsDescription \|\| ''\)/, "the body comes only from the Xiaohongshu field");
+  assert.match(source, /if \(!xhsDescription\) return true;/, "a package without a body keeps the earlier prose behavior");
+  assert.match(source, /key\(state\.plainText\) === expected && key\(state\.proseBeforeTopics\) === expected/, "the body must be exact and precede the first topic entity");
+  assert.match(source, /leading\.setEndBefore\(firstTopic\)/, "position is read from the editor start up to the first topic entity");
+  assert.match(topicFlow, /verified\.gates\.tags\.ok&&verified\.gates\.description\.ok/, "a rebuild succeeds only when body and topics both verify");
+  assert.match(source, /!current\.gates\.tags\.ok \|\| !current\.gates\.description\.ok/, "a body mismatch must rebuild the shared editor");
+  assert.doesNotMatch(source, /insertHTML|tiptap-topic/, "the body must not be injected as editor HTML");
 });
 
 test("Xiaohongshu cover repair resumes by reselecting the requested source asset", () => {
@@ -213,8 +240,8 @@ test("Bilibili keeps homepage and personal-space cover verification independent"
   assert.match(source, /const bilibiliCoverAssets = \[/);
   assert.match(source, /slot:'homepage-master',ratio:'4:3'/);
   assert.match(source, /slot:'personal-space',ratio:'16:9'/);
-  assert.match(source, /editor:'#editor_4_3',key:'extra'/);
-  assert.match(source, /editor:'#editor_16_9',key:'main'/);
+  assert.match(source, /editor:'#editor_4_3',empty:'\.cover-editor-panel-canvas-empty\.ratio_4_3',key:'extra'/);
+  assert.match(source, /editor:'#editor_16_9',empty:'\.cover-editor-panel-canvas-empty\.ratio_16_9',key:'main'/);
   assert.match(source, /bilibiliCoverReceiptMatches\(asset,receipt\?\.slots\?\.\[asset\.slot\]/);
   assert.match(source, /bilibiliCoverAssets\.every\(asset=>bilibiliCoverReceiptMatches\(asset,receipt\?\.slots\?\.\[asset\.slot\],imagesBySlot\[asset\.slot\]\)\)/, "READY requires current live proof for both slots");
   assert.doesNotMatch(source, /slots:\['homepage-4:3','space-16:9'\]/, "one 4:3 upload cannot claim both slots");
@@ -235,6 +262,25 @@ test("Bilibili keeps homepage and personal-space cover verification independent"
   assert.match(source, /item\.extra\?\.edited===cardUrl/, "the visible primary card URL must bind to one cover-list item");
   assert.match(source, /matches\.length===1\?matches\[0\]:null/, "ambiguous ownership must fail closed");
   assert.match(source, /personal-space':image\(item\?\.main\)/, "the 16:9 slot is checked against the main URL, not a PK cover");
+});
+
+test("Bilibili cover upload handles a slot that is still an empty uploader", () => {
+  const source = fs.readFileSync(path.join(PLATFORM_DIR, "bilibili.mjs"), "utf8");
+  const start = source.indexOf("async function uploadBilibiliCoverSlot");
+  const end = source.indexOf("async function finishBilibiliCoverEditor", start);
+  assert.ok(start >= 0 && end > start, "cover slot upload must remain discoverable");
+  const slotFlow = source.slice(start, end);
+  assert.match(source, /async function probeBilibiliCoverSlotState/, "the slot state must be read from the live editor");
+  assert.match(source, /emptySelector\+' input\[type=file\]'/, "an empty slot is uploaded through its own scoped input");
+  assert.match(source, /inputs\.length===1/, "an ambiguous empty uploader must fail closed");
+  assert.match(source, /if\(state\.ok&&state\.state==='canvas'\)return/, "a canvas is accepted as soon as it appears");
+  assert.match(source, /if\(state\.ok\)sawEmpty=true;\s*await wait\(0\.5\)/, "a transient empty uploader must be polled, not acted on at once");
+  assert.match(slotFlow, /if\(!emptySlot\)await click\(asset\.editor/, "an empty uploader must not be clicked, which would open the native file chooser");
+  assert.match(slotFlow, /bilibili empty cover slot did not become a canvas after upload/, "the upload must be proven to materialize the slot canvas");
+  const materialized = slotFlow.indexOf("did not become a canvas after upload");
+  const proof = slotFlow.indexOf("let previewProof=null");
+  assert.ok(materialized >= 0 && proof > materialized, "the shared preview proof still runs after an empty-slot upload");
+  assert.doesNotMatch(slotFlow, /createElement\(['"]input['"]\)/, "the adapter must never create a fake cover input");
 });
 
 test("WeChat Channels refuses an unproven uploaded draft with an empty description", () => {

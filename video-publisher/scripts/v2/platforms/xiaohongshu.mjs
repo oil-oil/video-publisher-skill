@@ -1,5 +1,6 @@
 const xhsTitle = pkg.platformTitle.xiaohongshu;
 const xhsTopics = pkg.xhsTopics;
+const xhsDescription = String(pkg.xhsDescription || '');
 const xhsVideoName = videoPath.split(/[\\/]/).pop();
 const xhsCustomCover = pkg.cover?.uploadCustomCover === true;
 const xhsCoverPath = String(pkg.cover?.vertical3x4Path || '');
@@ -16,6 +17,47 @@ function xhsCoverReceiptMatches(receipt, background) {
     && receipt.acceptedImage?.width > 0 && receipt.acceptedImage?.height > 0
     && Math.abs(receipt.acceptedImage.width / receipt.acceptedImage.height - 0.75) < 0.01
     && receipt.afterUrl && background.includes(receipt.afterUrl));
+}
+
+// Without a requested body the adapter keeps its earlier behavior and does not judge
+// editor prose. With one, the exact body must be the only prose and precede the topics.
+function xhsDescriptionMatches(state) {
+  if (!xhsDescription) return true;
+  // Paragraph breaks read back as spaces, newlines, or nothing depending on how the text
+  // is extracted, so the comparison ignores whitespace entirely.
+  const key = value => String(value || '').replace(/\s+/g, '');
+  const expected = key(xhsDescription);
+  return key(state.plainText) === expected && key(state.proseBeforeTopics) === expected;
+}
+
+async function fillXhsDescription() {
+  if (!xhsDescription) return { ok: true, skipped: true };
+  const focused = await js(String.raw`(() => {
+    const editors = [...document.querySelectorAll('[contenteditable="true"], [contenteditable=""]')]
+    const editor = editors.find(el => /话题|creator-editor/i.test(String(el.className || ''))) || editors[0]
+    if (!editor) return { ok: false, reason: 'xiaohongshu body editor missing' }
+    editor.focus(); const selection = window.getSelection(); const range = document.createRange()
+    range.selectNodeContents(editor); range.collapse(false); selection.removeAllRanges(); selection.addRange(range)
+    return { ok: document.activeElement === editor }
+  })()`);
+  if (!focused.ok) return { ok: false, reason: focused.reason || 'xiaohongshu body editor did not take focus' };
+  const lines = xhsDescription.split('\n');
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index]) await cdp('Input.insertText', { text: lines[index] });
+    await wait(.15);
+    // The trailing Enter leaves the caret on a fresh line so topics follow the body.
+    await pressKey('Enter');
+    await wait(.15);
+  }
+  await wait(.5);
+  const after = await js(String.raw`(() => {
+    const editors = [...document.querySelectorAll('[contenteditable="true"], [contenteditable=""]')]
+    const editor = editors.find(el => /话题|creator-editor/i.test(String(el.className || ''))) || editors[0]
+    return String(editor?.innerText || editor?.textContent || '').replace(/\u200b/g, '').replace(/\s+/g, ' ').trim()
+  })()`);
+  return after.replace(/\s+/g, '') === xhsDescription.replace(/\s+/g, '')
+    ? { ok: true, text: after }
+    : { ok: false, reason: 'xiaohongshu body did not persist exact value', expected: xhsDescription, actual: after };
 }
 
 async function activateXhsCropPanel() {
@@ -64,7 +106,15 @@ async function inspectXiaohongshu() {
     }).filter(Boolean)
     const plainClone = editor?.cloneNode(true)
     plainClone?.querySelectorAll('a').forEach(el => el.remove())
-    const plainText = compact(plainClone?.innerText || plainClone?.textContent || '')
+    const plainText = compact(String(plainClone?.innerText || plainClone?.textContent || '').replace(/\u200b/g, ''))
+    // Body prose must sit before the first topic entity, so read it from the editor
+    // start up to that entity instead of trusting the overall plain text alone.
+    const firstTopic = editor?.querySelector('a') || null
+    let proseBeforeTopics = plainText
+    if (editor && firstTopic) {
+      const leading = document.createRange(); leading.selectNodeContents(editor); leading.setEndBefore(firstTopic)
+      proseBeforeTopics = compact(leading.toString().replace(/\u200b/g, ''))
+    }
     const topicCounts = Object.fromEntries(requestedTopics.map(tag => {
       const normalized = String(tag).replace(/\s+/g, '').toLowerCase()
       const count = anchorNames.filter(value => String(value).replace(/\s+/g, '').toLowerCase() === normalized).length
@@ -117,7 +167,7 @@ async function inspectXiaohongshu() {
       uploaded,
       controls: { title: visible(titleInput), topics: visible(editor) && visible(topicButton) },
     }
-    return { text: text.slice(0, 2600), title, editorText, selected, topicCounts, plainResidue, duplicate, originalEnabled, activeDialogs, coverBg, filenameVisible, uploaded, uploading, failed, loginRequired, earlyMutation }
+    return { text: text.slice(0, 2600), title, editorText, plainText, proseBeforeTopics, selected, topicCounts, plainResidue, duplicate, originalEnabled, activeDialogs, coverBg, filenameVisible, uploaded, uploading, failed, loginRequired, earlyMutation }
   })(${JSON.stringify(xhsVideoName)}, ${JSON.stringify(xhsTitle)}, ${JSON.stringify(xhsTopics)})`);
   const buttons = await inspectFinalButtons(/^(发布|发布笔记)$/);
   const identityOk = !state.uploaded || state.filenameVisible || state.title === xhsTitle;
@@ -135,6 +185,9 @@ async function inspectXiaohongshu() {
         ? okGate({ filename: xhsVideoName, stable: true })
         : failedGate({ filename: xhsVideoName, uploaded: state.uploaded, uploading: state.uploading, failed: state.failed }),
       title: state.title === xhsTitle ? okGate({ expected: xhsTitle, actual: state.title }) : failedGate({ expected: xhsTitle, actual: state.title }),
+      description: xhsDescriptionMatches(state)
+        ? okGate({ expected: xhsDescription, actual: state.plainText, beforeTopics: state.proseBeforeTopics })
+        : failedGate({ expected: xhsDescription, actual: state.plainText, beforeTopics: state.proseBeforeTopics, editorText: state.editorText }),
       tags: state.selected.length === xhsTopics.length && !state.plainResidue.length && !state.duplicate.length
         ? okGate({ requested: xhsTopics, selected: state.selected, topicCounts: state.topicCounts })
         : failedGate({ requested: xhsTopics, selected: state.selected, plainResidue: state.plainResidue, duplicate: state.duplicate, topicCounts: state.topicCounts }),
@@ -267,7 +320,9 @@ async function rebuildXhsTopics() {
     if (!cleared.ok) return {...cleared,attempts};
     if(rebuildAttempt>1)await wait(1.5*rebuildAttempt);
     let failure=null;
-    for (const tag of xhsTopics) {
+    const body=await fillXhsDescription();
+    if(!body.ok)failure={...body,stage:'body'};
+    for (const tag of failure?[]:xhsTopics) {
     const queryTag = String(tag).replace(/\s+/g, '');
     const started = await js(String.raw`(() => {
       const editors = [...document.querySelectorAll('[contenteditable="true"], [contenteditable=""]')]
@@ -318,14 +373,16 @@ async function rebuildXhsTopics() {
     }
     if(!failure){
       const verified=await inspectXiaohongshu();
-      if(verified.gates.tags.ok)return {ok:true,rebuildAttempt,attempts:[...attempts,{rebuildAttempt,result:'committed'}]};
-      failure={ok:false,reason:'xiaohongshu topic entities did not pass exact post-build verification',evidence:verified.gates.tags.evidence};
+      if(verified.gates.tags.ok&&verified.gates.description.ok)return {ok:true,rebuildAttempt,body,attempts:[...attempts,{rebuildAttempt,result:'committed'}]};
+      failure=verified.gates.tags.ok
+        ?{ok:false,reason:'xiaohongshu body did not stay exact and ahead of the topics after the build',evidence:verified.gates.description.evidence}
+        :{ok:false,reason:'xiaohongshu topic entities did not pass exact post-build verification',evidence:verified.gates.tags.evidence};
     }
     attempts.push({rebuildAttempt,...failure});
     if(rebuildAttempt<3)await wait(2*rebuildAttempt);
   }
   const last=attempts.at(-1)||{};
-  return {ok:false,reason:'xiaohongshu exact topics did not commit after bounded whole-set rebuilds',lastFailure:last,attempts};
+  return {ok:false,reason:'xiaohongshu exact body and topics did not commit after bounded whole-set rebuilds',lastFailure:last,attempts};
 }
 
 async function ensureXhsOriginal() {
@@ -636,13 +693,14 @@ async function ensureXiaohongshuEarlyMetadata(before) {
   if (!current.gates.title.ok) {
     return { ok: false, actions, current, blocker: typedBlocker('ACTION_FAILED', '小红书标题没有持久化', { evidence: current.gates.title.evidence }) };
   }
-  if (!current.gates.tags.ok) actions.tags = await rebuildXhsTopics();
+  // Body and topics share one editor, so either mismatch rebuilds both in order.
+  if (!current.gates.tags.ok || !current.gates.description.ok) actions.tags = await rebuildXhsTopics();
   if (actions.tags && !actions.tags.ok) {
     current = await inspectXiaohongshu();
     return { ok: false, actions, current, blocker: typedBlocker('ACTION_FAILED', actions.tags.reason, { evidence: actions.tags }) };
   }
   current = await inspectXiaohongshu();
-  return { ok: current.gates.title.ok && current.gates.tags.ok, actions, current };
+  return { ok: current.gates.title.ok && current.gates.tags.ok && current.gates.description.ok, actions, current };
 }
 
 async function prefillXiaohongshu() {

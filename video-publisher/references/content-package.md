@@ -13,7 +13,7 @@
 
 `videoPath` 必须是本地绝对路径，`title` 必须存在。JSON 中的 `\n` 编码在解析后必须成为真实换行，不能把反斜杠和字母 `n` 当作正文保存。
 
-oil 默认只写标题和 tags，不主动为小红书、抖音、B 站或视频号另写介绍正文。平台校验若要求 description，填标题，或标题加一行 tags。用户明确提供了某个平台的正文时，把它原样写进该平台的描述字段；小红书用 `xhsDescription`，省略时编辑器里只有话题。
+默认只写标题和 tags，不主动写正文；平台若必填 description 就填标题或加 tags。用户提供某平台正文时原样写入对应字段；小红书用 `xhsDescription`，省略则只写话题。
 
 ## 五平台基础示例
 
@@ -46,11 +46,9 @@ oil 默认只写标题和 tags，不主动为小红书、抖音、B 站或视频
 
 ```text
 xhsTitle | xiaohongshuTitle：可选标题覆盖
-xhsDescription | xiaohongshuDescription：可选正文，写在话题实体之前；不要在正文内写 hashtag
+xhsDescription | xiaohongshuDescription：可选正文（不回退 `description`），在话题前，禁 hashtag；与话题合计 ≤1000 code point
 xhsTopics：至少一个真实话题标签，不得包含半角点 `.`
 ```
-
-`xhsDescription` 只读取自己的字段，不回退到共享 `description`，避免其他平台的描述意外变成小红书正文。正文加话题合计不得超过 1000 个 code point。
 
 标题加权长度不得超过 20：所有 ASCII 字符（英文字母、数字、空格和半角标点）算 0.5，其他 Unicode code point 算 1。加权长度未超限时保留原始标题。
 

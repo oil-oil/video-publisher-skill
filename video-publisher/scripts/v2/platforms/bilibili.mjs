@@ -6,9 +6,32 @@ const bilibiliVideoName = videoPath.split(/[\\/]/).pop();
 const bilibiliVideoStem = bilibiliVideoName.replace(/\.[^.]+$/,'');
 const bilibiliCustomCover = pkg.cover?.uploadCustomCover === true;
 const bilibiliCoverAssets = [
-  {slot:'homepage-master',ratio:'4:3',path:String(pkg.cover?.horizontal4x3Path||''),editor:'#editor_4_3',key:'extra'},
-  {slot:'personal-space',ratio:'16:9',path:String(pkg.cover?.horizontal16x9Path||''),editor:'#editor_16_9',key:'main'},
+  {slot:'homepage-master',ratio:'4:3',path:String(pkg.cover?.horizontal4x3Path||''),editor:'#editor_4_3',empty:'.cover-editor-panel-canvas-empty.ratio_4_3',key:'extra'},
+  {slot:'personal-space',ratio:'16:9',path:String(pkg.cover?.horizontal16x9Path||''),editor:'#editor_16_9',empty:'.cover-editor-panel-canvas-empty.ratio_16_9',key:'main'},
 ];
+
+// The cover editor renders a slot in one of two states. A slot that already holds an image
+// is a canvas (`#editor_4_3`); a slot with no image yet, for example right after upload
+// before any frame cover exists, is an empty uploader with its own file input and no canvas.
+async function probeBilibiliCoverSlotState(asset) {
+  // An empty slot usually fills itself with a frame cover a moment after the editor opens,
+  // so prefer the canvas and settle on the empty uploader only when it persists.
+  let state=null,sawEmpty=false;
+  for(let i=0;i<16;i+=1){
+    state=await js(String.raw`((editorSelector,emptySelector)=>{
+      const dialog=[...document.querySelectorAll('.bcc-dialog')].find(e=>e.getBoundingClientRect().width>20&&/封面制作/.test(e.innerText||''));
+      if(!dialog)return {ok:false,reason:'bilibili cover editor closed before slot selection'};
+      if(dialog.querySelector(editorSelector))return {ok:true,state:'canvas'};
+      const inputs=[...dialog.querySelectorAll(emptySelector+' input[type=file]')].filter(e=>/image/i.test(e.accept));
+      if(inputs.length===1){for(const stale of document.querySelectorAll('#vp2-bili-cover-empty'))stale.removeAttribute('id');inputs[0].id='vp2-bili-cover-empty';return {ok:true,state:'empty',selector:'#vp2-bili-cover-empty'}}
+      return {ok:false,reason:'bilibili cover slot is neither a canvas nor an empty uploader',emptyInputs:inputs.length};
+    })(${JSON.stringify(asset.editor)},${JSON.stringify(asset.empty)})`);
+    if(state.ok&&state.state==='canvas')return {...state,sawEmpty,polls:i+1};
+    if(state.ok)sawEmpty=true;
+    await wait(0.5);
+  }
+  return state.ok?{...state,sawEmpty,polls:16}:{...state,slot:asset.slot};
+}
 
 function bilibiliCoverRatioMatches(image, ratio) {
   const [width,height]=ratio.split(':').map(Number);
@@ -276,15 +299,30 @@ async function uploadBilibiliCoverSlot(asset) {
   if(!exposed?.ok)return exposed;
   const sync=await js(String.raw`(()=>{const dialog=[...document.querySelectorAll('.bcc-dialog')].find(e=>e.getBoundingClientRect().width>20&&/封面制作/.test(e.innerText||''));const inputs=[...(dialog?.querySelectorAll('.sync-checkbox input[type=checkbox]')||[])];for(const input of inputs)if(input.checked)(input.closest('label')||input).click();return {ok:inputs.length===2&&inputs.every(i=>!i.checked)}})()`);
   if(!sync.ok)return {ok:false,reason:'bilibili dual-ratio sync could not be disabled'};
-  await click(asset.editor,{label:'select bilibili cover slot'});
-  let active=false;
-  for(let i=0;i<12;i+=1){active=await js(`(()=>{const e=document.querySelector(${JSON.stringify(asset.editor)});return !!e?.parentElement.classList.contains('active')})()`);if(active)break;await wait(0.25)}
+  const slotState=await probeBilibiliCoverSlotState(asset);
+  if(!slotState.ok)return slotState;
+  const emptySlot=slotState.state==='empty';
+  const uploadSelector=emptySlot?slotState.selector:exposed.selector;
+  // An empty slot has no canvas to select; its own uploader targets it directly. Clicking
+  // it would open the native file chooser, so the slot is selected only after it has an image.
+  if(!emptySlot)await click(asset.editor,{label:'select bilibili cover slot'});
+  let active=emptySlot;
+  for(let i=0;i<12&&!emptySlot;i+=1){active=await js(`(()=>{const e=document.querySelector(${JSON.stringify(asset.editor)});return !!e?.parentElement.classList.contains('active')})()`);if(active)break;await wait(0.25)}
   if(!active)return {ok:false,reason:'bilibili requested cover slot did not become active',slot:asset.slot};
   const previousPreviewUrl=await js(String.raw`(()=>getComputedStyle(document.querySelector('.bcc-dialog .cover-upload .upload-area')).backgroundImage.match(/url\(["']?([^"')]+)/)?.[1]||'')()`);
-  await js(String.raw`(()=>{const input=document.querySelector('#vp2-bili-cover');input.value='';window.__VP2_BILI_SELECTED_FILE__=null;input.addEventListener('change',()=>{const f=input.files?.[0];window.__VP2_BILI_SELECTED_FILE__=f?{name:f.name,size:f.size,type:f.type}:null},{capture:true,once:true});return true})()`);
-  try{await uploadFile(exposed.selector,asset.path)}catch(error){return {ok:false,reason:String(error?.message||error)}}
+  const armed=await js(String.raw`((selector)=>{const input=document.querySelector(selector);if(!input)return false;input.value='';window.__VP2_BILI_SELECTED_FILE__=null;input.addEventListener('change',()=>{const f=input.files?.[0];window.__VP2_BILI_SELECTED_FILE__=f?{name:f.name,size:f.size,type:f.type}:null},{capture:true,once:true});return true})(${JSON.stringify(uploadSelector)})`);
+  if(!armed)return {ok:false,reason:'bilibili cover input disappeared before upload',slot:asset.slot,slotState:slotState.state};
+  try{await uploadFile(uploadSelector,asset.path)}catch(error){return {ok:false,reason:String(error?.message||error)}}
   const selectedFile=await js('window.__VP2_BILI_SELECTED_FILE__');
   if(selectedFile?.name!==path.basename(asset.path)||selectedFile?.size!==fs.statSync(asset.path).size)return {ok:false,reason:'bilibili requested cover file was not proven',selectedFile};
+  if(emptySlot){
+    // The upload turns the empty uploader into a canvas. Select that canvas so the shared
+    // preview and the active state are read for this slot, exactly as in the canvas path.
+    let materialized=false;
+    for(let i=0;i<40;i+=1){materialized=await js(`!!document.querySelector(${JSON.stringify('.bcc-dialog '+asset.editor)})`);if(materialized)break;await wait(0.5)}
+    if(!materialized)return {ok:false,reason:'bilibili empty cover slot did not become a canvas after upload',slot:asset.slot,selectedFile};
+    await click(asset.editor,{label:'select bilibili cover slot'});
+  }
   let previewProof=null;
   for(let i=0;i<30;i+=1){
     previewProof=await js(String.raw`((selector,slot,previousUrl)=>{
@@ -297,7 +335,7 @@ async function uploadBilibiliCoverSlot(asset) {
     if(previewProof?.changed&&previewProof.active&&previewProof.loaded&&bilibiliCoverRatioMatches(previewProof,asset.ratio))break;await wait(0.5);
   }
   if(!previewProof?.changed||!previewProof.active||!previewProof.loaded||!bilibiliCoverRatioMatches(previewProof,asset.ratio))return {ok:false,reason:'bilibili requested slot preview did not load at the expected ratio',previewProof};
-  return {ok:true,receipt:{assetPath:asset.path,ratio:asset.ratio,selectedFile,previewProof}};
+  return {ok:true,slotState:slotState.state,sawEmptySlot:slotState.sawEmpty,slotPolls:slotState.polls,receipt:{assetPath:asset.path,ratio:asset.ratio,selectedFile,previewProof}};
 }
 
 async function finishBilibiliCoverEditor(receipt) {

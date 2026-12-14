@@ -92,6 +92,7 @@ test("YouTube READY requires audience, full settings, visibility, and final-save
   assert.equal(verdict.ready, false);
   assert.deepEqual(verdict.missing, ["visibility"]);
   assert.equal(classifyVerdict(verdict), "needs_mutation");
+  assert.ok(requiredGates("xiaohongshu").includes("description"), "Xiaohongshu READY must cover the optional body gate");
   assert.deepEqual(requiredGates("youtube"), [
     "authenticated", "draftIdentity", "video", "title", "description", "tags",
     "audience", "settings", "cover", "visibility", "noBlockingDialog",

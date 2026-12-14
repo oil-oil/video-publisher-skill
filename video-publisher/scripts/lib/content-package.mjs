@@ -156,6 +156,8 @@ export function readPackage(packagePath, { config: suppliedConfig } = {}) {
     youtube: String(parsed.youtubeTitle || title).trim(),
   };
   const description = normalizeDescription(parsed.description || "");
+  // Xiaohongshu body is opt-in: only its own field writes prose, never the shared description.
+  const xhsDescription = normalizeDescription(parsed.xhsDescription || parsed.xiaohongshuDescription || "");
   const douyinDescription = normalizeDescription(parsed.douyinDescription || parsed.description || "");
   const bilibiliDescription = normalizeDescription(parsed.bilibiliDescription || parsed.description || "");
   const wechatDescription = normalizeDescription(parsed.wechatDescription || parsed.description || "");
@@ -208,6 +210,7 @@ export function readPackage(packagePath, { config: suppliedConfig } = {}) {
     title,
     platformTitle,
     description,
+    xhsDescription,
     douyinDescription,
     bilibiliDescription,
     wechatDescription,
@@ -236,7 +239,7 @@ export function validateCommonPackage(pkg) {
   const errors = [];
   if (!pkg.title) errors.push("title is required");
   if (hasLiteralEscapedNewline(pkg.title)) errors.push("title contains literal escaped newline");
-  for (const key of ["description", "douyinDescription", "bilibiliDescription", "wechatDescription", "youtubeDescription"]) {
+  for (const key of ["description", "xhsDescription", "douyinDescription", "bilibiliDescription", "wechatDescription", "youtubeDescription"]) {
     if (hasLiteralEscapedNewline(pkg[key])) errors.push(`${key} contains literal escaped newline; use real newlines`);
   }
   return errors;
@@ -322,6 +325,14 @@ export function validateXiaohongshuPackage(pkg, options = {}) {
   if (dottedTopics.length) {
     errors.push(`xiaohongshu topics do not support "."; use a dot-free label instead: ${dottedTopics.join(", ")}`);
   }
+  const xhsDescription = String(pkg.xhsDescription || "");
+  if ((xhsDescription.match(/#[^\s#]+/g) || []).length) {
+    errors.push("xhsDescription must not contain inline hashtags; use xhsTopics");
+  }
+  // The body and topic entities share Xiaohongshu's 1000-character editor limit.
+  const xhsBodyLength = codePointLength(xhsDescription)
+    + pkg.xhsTopics.reduce((total, topic) => total + codePointLength(topic) + 2, 0);
+  if (xhsDescription && xhsBodyLength > 1000) errors.push(`xiaohongshu body with topics is ${xhsBodyLength}/1000`);
   return errors;
 }
 

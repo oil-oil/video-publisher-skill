@@ -319,6 +319,47 @@ test("Xiaohongshu title counts every ASCII character as half a character", async
   });
 });
 
+test("Xiaohongshu body is opt-in, never inherits the shared description, and rejects inline hashtags", async () => {
+  await withTempDir(async root => {
+    const packagePath = path.join(root, "package.json");
+    await fs.promises.writeFile(packagePath, JSON.stringify({
+      title: "Model guide",
+      description: "Shared description",
+      xhsTopics: ["Codex"],
+    }));
+    assert.equal(readPackage(packagePath, { config: defaultConfig() }).xhsDescription, "");
+
+    await fs.promises.writeFile(packagePath, JSON.stringify({
+      title: "Model guide",
+      xhsDescription: "Line one\r\nLine two\n",
+      xhsTopics: ["Codex"],
+    }));
+    const pkg = readPackage(packagePath, { config: defaultConfig() });
+    assert.equal(pkg.xhsDescription, "Line one\nLine two");
+    assert.deepEqual(validateXiaohongshuPackage(pkg), []);
+
+    await fs.promises.writeFile(packagePath, JSON.stringify({
+      title: "Model guide",
+      xhsDescription: "Body with #Codex inline",
+      xhsTopics: ["Codex"],
+    }));
+    assert.match(
+      validateXiaohongshuPackage(readPackage(packagePath, { config: defaultConfig() })).join("; "),
+      /xhsDescription must not contain inline hashtags/,
+    );
+
+    await fs.promises.writeFile(packagePath, JSON.stringify({
+      title: "Model guide",
+      xhsDescription: "长".repeat(995),
+      xhsTopics: ["Codex"],
+    }));
+    assert.match(
+      validateXiaohongshuPackage(readPackage(packagePath, { config: defaultConfig() })).join("; "),
+      /xiaohongshu body with topics is 1002\/1000/,
+    );
+  });
+});
+
 test("Xiaohongshu topics reject the unsupported half-width dot before browser work", async () => {
   await withTempDir(async root => {
     const packagePath = path.join(root, "package.json");

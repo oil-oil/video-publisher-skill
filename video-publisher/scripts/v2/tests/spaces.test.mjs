@@ -6,10 +6,12 @@ import path from "node:path";
 import { acquireJobLock } from "../lib/job-lock.mjs";
 import {
   buildCleanupPlan,
+  buildManualHandoffTargets,
   buildSpaceName,
   collectCompletedSpaces,
   collectJobSpaces,
   collectProtectedSpaces,
+  manualHandoffScript,
   retireCurrentSpaces,
   selectSpacesToClose,
   shouldCloseCurrentSpaces,
@@ -322,4 +324,92 @@ test("buildCleanupPlan protects active parallel orchestrator spaces even with ma
     release();
     await fs.promises.rm(root, { recursive: true, force: true });
   }
+});
+
+test("buildManualHandoffTargets only selects READY kept spaces outside inspect/close/error paths", () => {
+  const state = {
+    platforms: {
+      douyin: { taskSpaceName: "space-douyin", verdict: { ready: true } },
+      xiaohongshu: { taskSpaceName: "space-xhs", verdict: { ready: false } },
+      wechat_channels: { taskSpaceName: "space-wx", verdict: { ready: true } },
+    },
+  };
+  assert.deepEqual(
+    buildManualHandoffTargets({ platforms: ["douyin", "xiaohongshu", "wechat_channels"], keepSpace: true }, state, {}),
+    [
+      { platform: "douyin", name: "space-douyin" },
+      { platform: "wechat_channels", name: "space-wx" },
+    ],
+  );
+  assert.deepEqual(
+    buildManualHandoffTargets({ platforms: ["douyin"], keepSpace: true, inspectOnly: true }, state, {}),
+    [],
+    "inspect-only must leave the guard armed for the Agent confirmed-publish flow",
+  );
+  assert.deepEqual(
+    buildManualHandoffTargets({ platforms: ["douyin"], keepSpace: false }, state, { closeCurrent: true }),
+    [],
+  );
+  assert.deepEqual(
+    buildManualHandoffTargets({ platforms: ["douyin"], keepSpace: true }, state, { userControl: true }),
+    [],
+  );
+  assert.deepEqual(
+    buildManualHandoffTargets({ platforms: ["douyin"], keepSpace: true }, state, { inputChannelBroken: true }),
+    [],
+  );
+});
+
+test("manualHandoffScript releases clean guards by exact space name, skips user spaces, and rejects dirty guards", async () => {
+  const guards = {
+    "space-douyin": {
+      armed: true,
+      blockedAttempts: [],
+      releaseForManualHandoff() { this.armed = false; return { ok: true }; },
+    },
+    "space-dirty": {
+      armed: true,
+      blockedAttempts: [{ label: "发布" }],
+      releaseForManualHandoff() { return { ok: false, reason: "guard not clean and armed" }; },
+    },
+  };
+  const listed = [
+    { id: 9, name: "space-douyin", ownership: "agent" },
+    { id: 10, name: "space-dirty", ownership: "agent" },
+    { id: 11, name: "space-user", ownership: "user" },
+  ];
+  const logs = [];
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const script = manualHandoffScript([
+    { platform: "douyin", name: "space-douyin" },
+    { platform: "xiaohongshu", name: "space-dirty" },
+    { platform: "wechat_channels", name: "space-user" },
+  ]);
+  await new AsyncFunction("listTaskSpaces", "useTaskSpace", "console", script)(
+    async () => listed,
+    async name => ({
+      async pages() {
+        const url = name === "space-douyin"
+          ? "https://creator.douyin.com/creator-micro/content/upload"
+          : "https://creator.xiaohongshu.com/publish/publish";
+        return [{
+          url: () => url,
+          async evaluate(fn) {
+            const prev = globalThis.window;
+            globalThis.window = { __VIDEO_PUBLISHER_FINAL_GUARD__: guards[name] };
+            try { return fn(); } finally { globalThis.window = prev; }
+          },
+        }];
+      },
+    }),
+    { log(msg) { logs.push(msg); } },
+  );
+  const line = logs.find(item => item.startsWith("VIDEO_PUBLISHER_GUARD_HANDOFF:"));
+  assert.ok(line);
+  const parsed = JSON.parse(line.replace("VIDEO_PUBLISHER_GUARD_HANDOFF:", ""));
+  assert.equal(guards["space-douyin"].armed, false);
+  assert.equal(guards["space-dirty"].armed, true);
+  assert.equal(parsed.released.find(item => item.name === "space-douyin").status, "released");
+  assert.equal(parsed.released.find(item => item.name === "space-dirty").status, "dirty_guard");
+  assert.equal(parsed.released.find(item => item.name === "space-user").status, "user_control_skipped");
 });

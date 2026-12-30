@@ -145,15 +145,26 @@ async function armFinalPublishGuard() {
     if (existing?.armed === true && existing.version === 1) {
       return { ok: true, armed: true, version: existing.version, armedAt: existing.armedAt, blockedAttempts: existing.blockedAttempts.length }
     }
+    if (existing && existing.version === 1 && existing.listenerAttached === true) {
+      existing.armed = true
+      existing.armedAt = new Date().toISOString()
+      existing.blockedAttempts = []
+      delete existing.releasedAt
+      delete existing.releasedReason
+      return { ok: true, armed: true, version: existing.version, armedAt: existing.armedAt, blockedAttempts: 0 }
+    }
     const finalText = new RegExp(finalSource, finalFlags)
     const compact = value => String(value || '').replace(/\s+/g, ' ').trim()
-    const state = { armed: true, version: 1, armedAt: new Date().toISOString(), blockedAttempts: [] }
-    state.releaseForConfirmedPublish = () => {
+    const state = { armed: true, version: 1, listenerAttached: true, armedAt: new Date().toISOString(), blockedAttempts: [] }
+    const release = reason => {
       if (!state.armed || state.blockedAttempts.length) return { ok: false, reason: 'guard not clean and armed' }
       state.armed = false
       state.releasedAt = new Date().toISOString()
-      return { ok: true, releasedAt: state.releasedAt }
+      state.releasedReason = reason
+      return { ok: true, releasedAt: state.releasedAt, releasedReason: reason }
     }
+    state.releaseForConfirmedPublish = () => release('confirmed_publish')
+    state.releaseForManualHandoff = () => release('manual_handoff')
     const buttonLabel = element => {
       if (!(element instanceof Element)) return ''
       const buttonish = element.matches('button, input[type="submit"], [role="button"], .d-button, .bcc-button')

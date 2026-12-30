@@ -26,8 +26,10 @@ import { parsePublisherArgs, uniqueSpaceSuffix } from "./lib/cli-args.mjs";
 import {
   IN_PROGRESS_STATUSES,
   buildCleanupPlan,
+  buildManualHandoffTargets,
   buildSpaceName,
   cleanupTaskSpaces,
+  releaseReadyFinalGuards,
   retireCurrentSpaces,
   shouldRotateSpaces,
 } from "./lib/spaces.mjs";
@@ -803,9 +805,29 @@ async function main() {
   state.status = userControl ? "paused_user" : allReady ? "ready" : "blocked";
   const plan = await maybeCleanupSpaces(args, state, { complete, userControl, inputChannelBroken, incomingInProgress });
   await persistKeepSpace(store, state, args, plan?.closeCurrent === true);
+  await maybeReleaseReadyFinalGuards(args, state, {
+    userControl,
+    inputChannelBroken,
+    closeCurrent: plan?.closeCurrent === true,
+  });
   await store.close();
   console.log(JSON.stringify(summary(state, args.platforms, store.statePath), null, 2));
   if (!complete) process.exitCode = 10;
+}
+
+async function maybeReleaseReadyFinalGuards(args, state, { userControl = false, inputChannelBroken = false, closeCurrent = false } = {}) {
+  const targets = buildManualHandoffTargets(args, state, { userControl, inputChannelBroken, closeCurrent });
+  if (!targets.length) return null;
+  try {
+    const handoff = await releaseReadyFinalGuards(targets);
+    const unlocked = (handoff.released || []).filter(item => item.ok && item.status === "released");
+    if (unlocked.length) {
+      console.error(`[video-publisher-v2] released manual-publish guard: ${unlocked.map(item => `${item.platform}(${item.name})`).join(", ")}`);
+    }
+  } catch (error) {
+    console.error(`[video-publisher-v2] manual-publish guard handoff skipped: ${String(error?.message || error)}`);
+  }
+  return targets;
 }
 
 async function maybeCleanupSpaces(args, state, { complete, userControl, inputChannelBroken = false, incomingInProgress = false }) {

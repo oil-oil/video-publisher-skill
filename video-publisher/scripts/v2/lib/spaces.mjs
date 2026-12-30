@@ -238,3 +238,97 @@ export async function cleanupTaskSpaces(options) {
     detail: result.stderr.trim().slice(-800),
   };
 }
+
+const MANUAL_HANDOFF_HOST_SOURCES = Object.freeze({
+  xiaohongshu: "creator\\.xiaohongshu\\.com",
+  douyin: "creator\\.douyin\\.com",
+  bilibili: "member\\.bilibili\\.com",
+  wechat_channels: "channels\\.weixin\\.qq\\.com",
+  youtube: "studio\\.youtube\\.com|accounts\\.google\\.com",
+});
+
+export function buildManualHandoffTargets(args, state, { userControl = false, inputChannelBroken = false, closeCurrent = false } = {}) {
+  if (args.inspectOnly || args.cleanupOnly || userControl || inputChannelBroken || closeCurrent || args.keepSpace !== true) {
+    return [];
+  }
+  const selectedPlatforms = (args.platforms && args.platforms.length)
+    ? args.platforms
+    : Object.keys(state.platforms || {});
+  const targets = [];
+  for (const platform of selectedPlatforms) {
+    const item = state.platforms?.[platform];
+    if (!item || item.verdict?.ready !== true || !item.taskSpaceName) continue;
+    targets.push({ platform, name: item.taskSpaceName });
+  }
+  return targets;
+}
+
+export function manualHandoffScript(targets) {
+  return `
+const targets = ${JSON.stringify(targets)};
+const hostSources = ${JSON.stringify(MANUAL_HANDOFF_HOST_SOURCES)};
+const releaseOnPage = () => {
+  const g = window["__VIDEO_PUBLISHER_FINAL_GUARD__"];
+  if (!g) return { ok: true, status: "missing" };
+  if (g.armed !== true) return { ok: true, status: "already_disarmed" };
+  if (Array.isArray(g.blockedAttempts) && g.blockedAttempts.length > 0) {
+    return { ok: false, status: "dirty_guard", blockedAttempts: g.blockedAttempts.length };
+  }
+  const res = typeof g.releaseForManualHandoff === "function"
+    ? g.releaseForManualHandoff()
+    : typeof g.releaseForConfirmedPublish === "function"
+      ? g.releaseForConfirmedPublish()
+      : ((g.armed = false), { ok: true });
+  return { ok: Boolean(res && res.ok), status: res && res.ok ? "released" : ((res && res.reason) || "failed") };
+};
+const spaces = await listTaskSpaces();
+const byName = new Map((spaces || []).map(space => [String(space.name || ""), space]));
+const released = [];
+for (const target of targets) {
+  const space = byName.get(String(target.name || ""));
+  if (!space) {
+    released.push({ platform: target.platform, name: target.name, ok: false, status: "space_not_found" });
+    continue;
+  }
+  if (space.ownership === "user" || space.ownership === "agentDelegatedToUser") {
+    released.push({ platform: target.platform, name: target.name, id: space.id ?? space.spaceId ?? null, ok: false, status: "user_control_skipped" });
+    continue;
+  }
+  const hostRe = hostSources[target.platform] ? new RegExp(hostSources[target.platform]) : null;
+  try {
+    let outcome = { ok: false, status: "tab_not_found" };
+    if (typeof useTaskSpace === "function") {
+      const task = await useTaskSpace(space.name);
+      const pages = typeof task?.pages === "function" ? await task.pages() : [];
+      const page = pages.find(p => !hostRe || hostRe.test(String(typeof p.url === "function" ? p.url() : (p.url || ""))));
+      if (page && typeof page.evaluate === "function") {
+        outcome = await page.evaluate(releaseOnPage);
+      }
+    } else if (typeof useOrCreateTaskSpace === "function" && typeof listTabs === "function" && typeof js === "function") {
+      await useOrCreateTaskSpace(space.name);
+      const tabs = await listTabs();
+      const tab = (tabs || []).find(t => !hostRe || hostRe.test(String(t.url || "")));
+      if (tab) {
+        if (typeof switchTab === "function") await switchTab(tab.targetId);
+        outcome = await js(\`(\${releaseOnPage.toString()})()\`);
+      }
+    }
+    released.push({ platform: target.platform, name: target.name, id: space.id ?? space.spaceId ?? null, ...outcome });
+  } catch (error) {
+    released.push({ platform: target.platform, name: target.name, id: space.id ?? space.spaceId ?? null, ok: false, status: "error", error: String(error && error.message || error) });
+  }
+}
+console.log("VIDEO_PUBLISHER_GUARD_HANDOFF:" + JSON.stringify({ released }));
+`;
+}
+
+export async function releaseReadyFinalGuards(targets) {
+  if (!targets || !targets.length) return { ok: true, released: [], detail: "" };
+  const result = await runEgoScript(manualHandoffScript(targets));
+  const match = `${result.stdout}\n${result.stderr}`.match(/VIDEO_PUBLISHER_GUARD_HANDOFF:(\{.*\})/);
+  return {
+    ok: result.code === 0,
+    released: match ? JSON.parse(match[1]).released : [],
+    detail: result.stderr.trim().slice(-800),
+  };
+}

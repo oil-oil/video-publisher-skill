@@ -1183,3 +1183,76 @@ test("subset inspect succeeds when an unselected sibling platform cover file is 
     await fs.promises.rm(root, { recursive: true, force: true });
   }
 });
+
+test("publisher disarms final-publish guard on READY kept spaces, but keeps guard armed on inspect-only and close-on-complete", async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "video-publisher-v2-handoff-guard-"));
+  try {
+    const videoPath = path.join(root, "sample.mp4");
+    const packagePath = path.join(root, "package.json");
+    const configPath = path.join(root, "config.json");
+    const readyLog = path.join(root, "ready-ego.log");
+    const inspectLog = path.join(root, "inspect-ego.log");
+    const closeLog = path.join(root, "close-ego.log");
+    await fs.promises.writeFile(videoPath, mp4WithDuration(15));
+    await fs.promises.writeFile(configPath, JSON.stringify({
+      schemaVersion: 2,
+      onboarding: { completed: true },
+      sourceDirectory: root,
+      availablePlatforms: ["douyin"],
+      defaultPlatforms: ["douyin"],
+      declarations: { originalityPolicy: "all_videos_original" },
+    }));
+    await fs.promises.writeFile(packagePath, JSON.stringify({
+      videoPath,
+      title: "手动发布自动解锁测试",
+      douyinTopics: ["测试"],
+      cover: { uploadCustomCover: false },
+    }));
+
+    const baseEnv = {
+      ...process.env,
+      VIDEO_PUBLISHER_CONFIG: configPath,
+      VIDEO_PUBLISHER_V2_RUNNER: path.join(DIR, "mock-runner.mjs"),
+    };
+
+    const readyRes = await run(process.execPath, [
+      path.join(V2_DIR, "publisher.mjs"),
+      "--package", packagePath,
+      "--platform", "douyin",
+      "--job-id", "handoff-ready-job",
+      "--state-root", root,
+      "--no-cleanup-stale-spaces",
+    ], { env: { ...baseEnv, VIDEO_PUBLISHER_V2_CLEANUP_LOG: readyLog } });
+    assert.equal(readyRes.code, 0, `${readyRes.stderr}\n${readyRes.stdout}`);
+    assert.equal(fs.existsSync(readyLog), true, "kept READY draft should run manual-handoff guard release");
+    const readyScript = await fs.promises.readFile(readyLog, "utf8");
+    assert.match(readyScript, /VIDEO_PUBLISHER_GUARD_HANDOFF/);
+
+    const inspectRes = await run(process.execPath, [
+      path.join(V2_DIR, "publisher.mjs"),
+      "--package", packagePath,
+      "--platform", "douyin",
+      "--job-id", "handoff-ready-job",
+      "--inspect-only",
+      "--state-root", root,
+      "--no-cleanup-stale-spaces",
+    ], { env: { ...baseEnv, VIDEO_PUBLISHER_V2_CLEANUP_LOG: inspectLog } });
+    assert.equal(inspectRes.code, 0, `${inspectRes.stderr}\n${inspectRes.stdout}`);
+    assert.equal(fs.existsSync(inspectLog), false, "inspect-only must not release the final-publish guard");
+
+    const closeRes = await run(process.execPath, [
+      path.join(V2_DIR, "publisher.mjs"),
+      "--package", packagePath,
+      "--platform", "douyin",
+      "--job-id", "handoff-close-job",
+      "--close-on-complete",
+      "--state-root", root,
+      "--no-cleanup-stale-spaces",
+    ], { env: { ...baseEnv, VIDEO_PUBLISHER_V2_CLEANUP_LOG: closeLog } });
+    assert.equal(closeRes.code, 0, `${closeRes.stderr}\n${closeRes.stdout}`);
+    const closeScript = await fs.promises.readFile(closeLog, "utf8");
+    assert.doesNotMatch(closeScript, /VIDEO_PUBLISHER_GUARD_HANDOFF/);
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true });
+  }
+});
